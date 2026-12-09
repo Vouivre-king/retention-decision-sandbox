@@ -1,0 +1,21 @@
+# 数据与配置：合规要求，禁止上传
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+*.csv
+*.xlsx
+*.parquet
+.env
+config.local.*
+
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# 系统
+.DS_Store
+Thumbs.db
