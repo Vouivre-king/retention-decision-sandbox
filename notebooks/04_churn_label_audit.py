@@ -1,10 +1,12 @@
-"""Step B: churn label construction and audit for UCI Online Retail II.
+"""Churn label construction and audit for UCI Online Retail II.
 
-Feature window: [cutoff - 12 months, cutoff)
-Label window:   [cutoff, cutoff + N days)
-Cohort: customers with >=1 valid transaction in the feature window.
-churn = 1 iff zero valid transactions in the label window.
-No features are taken from the label window. No cleaning rules are changed.
+Two parallel cohorts:
+  full   = >=1 valid transaction in [cutoff-12 months, cutoff)
+  active = >=1 valid transaction in [cutoff-180 days, cutoff)
+
+Feature values (orders, recency, is_one_time) always come from the 12-month
+feature window. churn = 1 iff zero valid transactions in [cutoff, cutoff+N days).
+No cleaning rules are changed. No modelling is performed here.
 """
 import os
 from pathlib import Path
@@ -16,29 +18,46 @@ os.chdir(ROOT)
 
 SRC = ROOT / "data" / "processed" / "uci_clean.parquet"
 OUT = ROOT / "outputs" / "churn_label_audit.md"
-LABELS = ROOT / "data" / "processed" / "churn_labels_main.parquet"
+LABELS_FULL = ROOT / "data" / "processed" / "churn_labels_full.parquet"
+LABELS_ACTIVE = ROOT / "data" / "processed" / "churn_labels_active.parquet"
+LABELS_MAIN = ROOT / "data" / "processed" / "churn_labels_main.parquet"
 
-MAIN_CUTOFF = pd.Timestamp("2011-09-09")
-ROLLING_CUTOFFS = [
-    pd.Timestamp("2011-03-09"),
-    pd.Timestamp("2011-06-09"),
-    MAIN_CUTOFF,
-]
+VALIDATION_CUTOFF = pd.Timestamp("2011-03-09")
+MAIN_CUTOFF = pd.Timestamp("2011-06-09")
+EXTRAPOLATION_CUTOFF = pd.Timestamp("2011-09-09")
+CUTOFFS = [VALIDATION_CUTOFF, MAIN_CUTOFF, EXTRAPOLATION_CUTOFF]
+CUTOFF_ROLES = {
+    VALIDATION_CUTOFF: "同期验证",
+    MAIN_CUTOFF: "主建模口径",
+    EXTRAPOLATION_CUTOFF: "含圣诞季外推验证",
+}
+COHORT_TYPES = ["full", "active"]
+ACTIVE_LOOKBACK = pd.Timedelta(days=180)
 WINDOWS = [60, 90, 120]
 
 df = pd.read_parquet(SRC)
 df["invoice_ts"] = pd.to_datetime(df["invoice_ts"])
+data_rows = len(df)
+data_customers = int(df["customer_id"].nunique())
 data_min = df["invoice_ts"].min()
 data_max = df["invoice_ts"].max()
 
 
-def audit(cutoff, label_days):
+def audit(cutoff, label_days, cohort_type):
     feature_start = cutoff - pd.DateOffset(months=12)
     label_end = cutoff + pd.Timedelta(days=label_days)
 
     feat = df[(df["invoice_ts"] >= feature_start) & (df["invoice_ts"] < cutoff)]
-    orders = feat.groupby("customer_id")["invoice_no"].nunique()
-    last_ts = feat.groupby("customer_id")["invoice_ts"].max()
+    orders_all = feat.groupby("customer_id")["invoice_no"].nunique()
+    last_all = feat.groupby("customer_id")["invoice_ts"].max()
+
+    if cohort_type == "active":
+        keep = last_all[last_all >= cutoff - ACTIVE_LOOKBACK].index
+        orders = orders_all.loc[keep]
+        last_ts = last_all.loc[keep]
+    else:
+        orders = orders_all
+        last_ts = last_all
 
     lab = df[(df["invoice_ts"] >= cutoff) & (df["invoice_ts"] < label_end)]
     active_customers = set(lab["customer_id"].unique())
@@ -51,6 +70,7 @@ def audit(cutoff, label_days):
 
     result = {
         "cutoff": cutoff,
+        "cohort_type": cohort_type,
         "feature_start": feature_start,
         "label_end": label_end,
         "cohort_size": int(len(orders)),
@@ -62,13 +82,16 @@ def audit(cutoff, label_days):
         "recency_median": float(recency_days.median()),
         "recency_p75": float(recency_days.quantile(0.75)),
         "max_feature_ts": feat["invoice_ts"].max(),
-        "leakage_free": bool(feat["invoice_ts"].max() < cutoff),
+        "window_constraint_holds": bool(feat["invoice_ts"].max() < cutoff),
         "label_window_fully_observed": bool(label_end <= data_max),
     }
 
     labeled = pd.DataFrame(
         {
             "customer_id": orders.index,
+            "cohort_type": cohort_type,
+            "cutoff": cutoff,
+            "label_days": label_days,
             "feature_orders": orders.values,
             "last_feature_ts": last_ts.values,
             "recency_days": recency_days.values,
@@ -79,112 +102,173 @@ def audit(cutoff, label_days):
     return result, labeled
 
 
-rolling = [audit(c, 90)[0] for c in ROLLING_CUTOFFS]
-main_result, main_labels = audit(MAIN_CUTOFF, 90)
-main_labels.to_parquet(LABELS, index=False)
+results = {}
+labels = {}
+for ctype in COHORT_TYPES:
+    for cutoff in CUTOFFS:
+        for days in WINDOWS:
+            result, labeled = audit(cutoff, days, ctype)
+            results[(ctype, cutoff, days)] = result
+            if days == 90:
+                labels[(ctype, cutoff)] = labeled
 
-sensitivity = []
-for days in WINDOWS:
-    result, _ = audit(MAIN_CUTOFF, days)
-    sensitivity.append(result)
+labels[("full", MAIN_CUTOFF)].to_parquet(LABELS_FULL, index=False)
+labels[("active", MAIN_CUTOFF)].to_parquet(LABELS_ACTIVE, index=False)
+labels[("full", MAIN_CUTOFF)].to_parquet(LABELS_MAIN, index=False)
 
-main_lab = df[
-    (df["invoice_ts"] >= MAIN_CUTOFF)
-    & (df["invoice_ts"] < MAIN_CUTOFF + pd.Timedelta(days=90))
+rates_90 = {
+    ctype: [results[(ctype, c, 90)]["churn_rate"] for c in CUTOFFS]
+    for ctype in COHORT_TYPES
+}
+all_rates = [r for values in rates_90.values() for r in values]
+main_full = results[("full", MAIN_CUTOFF, 90)]
+main_active = results[("active", MAIN_CUTOFF, 90)]
+sep_full_90 = results[("full", EXTRAPOLATION_CUTOFF, 90)]
+sep_full_60 = results[("full", EXTRAPOLATION_CUTOFF, 60)]
+sep_full_120 = results[("full", EXTRAPOLATION_CUTOFF, 120)]
+main_full_90 = results[("full", MAIN_CUTOFF, 90)]
+main_full_120 = results[("full", MAIN_CUTOFF, 120)]
+
+lab_window = df[
+    (df["invoice_ts"] >= EXTRAPOLATION_CUTOFF)
+    & (df["invoice_ts"] < EXTRAPOLATION_CUTOFF + pd.Timedelta(days=90))
 ]
-monthly_active = main_lab.groupby(
-    main_lab["invoice_ts"].dt.to_period("M")
+monthly_active = lab_window.groupby(
+    lab_window["invoice_ts"].dt.to_period("M")
 )["customer_id"].nunique()
 
 lines = [
     "# Churn 标签审计 — UCI Online Retail II",
     "",
-    "> 口径：特征窗 `[cutoff-12个月, cutoff)`，标签窗 `[cutoff, cutoff+N天)`；cohort = 特征窗内至少 1 笔有效交易的客户；`churn=1` 当且仅当标签窗内 0 笔有效交易。",
-    f"> 清洗后数据范围：{data_min} ~ {data_max}；有效交易行 776,624，客户 5,861。所有交易均已剔除取消单、Guest 订单、重复行、非商品码与价格异常。",
+    "> 口径：特征窗 `[cutoff-12个月, cutoff)`；标签窗 `[cutoff, cutoff+N天)`；`churn=1` 当且仅当标签窗内 0 笔有效交易。",
+    "> `full` cohort = 特征窗内至少 1 笔有效交易；`active` cohort = `[cutoff-180天, cutoff)` 内至少 1 笔有效交易。两套的特征值（订单数、recency、是否一次性）都只取 12 个月特征窗。",
+    f"> 清洗后数据：{data_rows:,} 行有效交易、{data_customers:,} 名客户，时间范围 {data_min} ~ {data_max}（实时从数据计算）。",
     "",
-    "## 1. 滚动 cutoff（90 天标签窗）",
+    "## 1. 主口径与 cutoff 角色",
     "",
-    "| cutoff | 特征窗起点 | cohort 客户数 | 流失人数 | 流失率 | 90 天标签窗结束 | 完整观测 |",
-    "|---|---|---:|---:|---:|---|---|",
+    f"- 主建模 cutoff：**{MAIN_CUTOFF.date()}**（淡季 + 数据较新），90 天流失率 **{main_full['churn_rate']:.2%}**（full cohort）。",
+    f"- 同期验证：{VALIDATION_CUTOFF.date()}；含圣诞季外推验证：{EXTRAPOLATION_CUTOFF.date()}。",
+    f"- 流失率的单点数字是**窗口季节的函数**，full cohort 90 天口径区间 **{min(rates_90['full']):.2%}–{max(rates_90['full']):.2%}**，主口径 **{main_full['churn_rate']:.2%}**。",
+    "",
+    "## 2. 滚动 cutoff × 90 天窗口（两套 cohort）",
+    "",
+    "| cutoff | 角色 | cohort_type | 特征窗起点 | cohort 客户数 | 流失人数 | 流失率 | 完整观测 |",
+    "|---|---|---|---|---:|---:|---:|---|",
 ]
-for r in rolling:
-    observed = "是" if r["label_window_fully_observed"] else "否（右删失）"
-    lines.append(
-        f"| {r['cutoff'].date()} | {r['feature_start'].date()} | {r['cohort_size']:,} | "
-        f"{r['churn_count']:,} | {r['churn_rate']:.2%} | {r['label_end'].date()} | {observed} |"
-    )
+for c in CUTOFFS:
+    for ctype in COHORT_TYPES:
+        r = results[(ctype, c, 90)]
+        observed = "是" if r["label_window_fully_observed"] else "否（右删失）"
+        lines.append(
+            f"| {c.date()} | {CUTOFF_ROLES[c]} | {ctype} | {r['feature_start'].date()} | "
+            f"{r['cohort_size']:,} | {r['churn_count']:,} | {r['churn_rate']:.2%} | {observed} |"
+        )
 
 lines += [
     "",
-    "## 2. 窗口敏感性（主 cutoff 2011-09-09，同一 cohort）",
+    "## 3. 窗口敏感性（三 cutoff × 60/90/120 天 × 两套 cohort）",
     "",
-    "| 标签窗 | cohort 客户数 | 流失人数 | 流失率 | 窗口结束 | 完整观测 |",
-    "|---|---:|---:|---:|---|---|",
+    "| cutoff | cohort_type | 标签窗 | cohort 客户数 | 流失人数 | 流失率 | 完整观测 |",
+    "|---|---|---|---:|---:|---:|---|",
 ]
-for r in sensitivity:
-    observed = "是" if r["label_window_fully_observed"] else "否（右删失）"
+for c in CUTOFFS:
+    for ctype in COHORT_TYPES:
+        for days in WINDOWS:
+            r = results[(ctype, c, days)]
+            observed = "是" if r["label_window_fully_observed"] else "否（右删失）"
+            lines.append(
+                f"| {c.date()} | {ctype} | {days} 天（至 {r['label_end'].date()}） | "
+                f"{r['cohort_size']:,} | {r['churn_count']:,} | {r['churn_rate']:.2%} | {observed} |"
+            )
+
+lines += [
+    "",
+    f"### 两套 cohort 的流失率差异（90 天）",
+    "",
+]
+for i, c in enumerate(CUTOFFS):
+    f_rate = rates_90["full"][i]
+    a_rate = rates_90["active"][i]
     lines.append(
-        f"| {r['cutoff'].date()} ~ {r['label_end'].date()}（{(r['label_end'] - r['cutoff']).days} 天） | "
-        f"{r['cohort_size']:,} | {r['churn_count']:,} | {r['churn_rate']:.2%} | "
-        f"{r['label_end'].date()} | {observed} |"
+        f"- {c.date()}（{CUTOFF_ROLES[c]}）：full {f_rate:.2%} vs active {a_rate:.2%}，差 {(a_rate - f_rate) * 100:+.2f}pp。"
     )
 lines += [
     "",
-    "> 120 天窗口结束于 2012-01-07，晚于数据末尾 2011-12-09，属右删失；该行仅作方向性参考，不与 90 天口径直接比较。",
+    f"**建模选择：选 `active` cohort。** 理由：full cohort 在主 cutoff 的 recency 中位数为 {main_full['recency_median']:.1f} 天、P75 为 {main_full['recency_p75']:.1f} 天，包含大量早已流失的客户；他们被标为 churn 并非「将要流失」，模型会退化成用 recency 猜标签。active cohort 只保留 cutoff 前 180 天内仍有交易的客户，更贴近「现在该不该干预」的业务问题。full cohort 保留作为对照与外推验证，不用于主模型。",
     "",
-    "### 季节性诊断（主标签窗内活跃客户数）",
+    "### 季节性诊断（2011-09-09 标签窗内活跃客户）",
     "",
 ]
 for month, count in monthly_active.items():
     lines.append(f"- {month}：{int(count):,} 名客户")
 lines += [
     "",
-    "标签窗内活跃客户从 9 月到 11 月明显上升，说明 Q4 圣诞季带来大量回归客户；这解释了 60 天到 90 天流失率的大幅下降，以及主 cutoff 低于前两个 cutoff 的现象。这是季节性，不是标签逻辑错误，也不通过改清洗规则消除。",
+    "9 月到 11 月活跃客户明显上升，说明 Q4 圣诞季带来大量回归客户；这解释了 60 天到 90 天流失率的大幅下降，以及 9 月 cutoff 低至 "
+    f"{sep_full_90['churn_rate']:.2%} 的季节性假象。按真实结果报告，不通过改清洗规则消除。",
     "",
-    "## 3. 一次性客户（主 cutoff）",
+    "## 4. 一次性客户（主 cutoff 2011-06-09，90 天）",
     "",
-    f"- 特征窗内仅 1 笔订单的客户，在**流失组**中占比：**{main_result['one_time_share_churn']:.2%}**",
-    f"- 在**留存组**中占比：**{main_result['one_time_share_retained']:.2%}**",
-    "- 定义：`is_one_time = 1` 当且仅当特征窗内去重 InvoiceNo 数 = 1。",
+    "| cohort_type | 流失组占比 | 留存组占比 |",
+    "|---|---:|---:|",
+]
+for ctype in COHORT_TYPES:
+    r = results[(ctype, MAIN_CUTOFF, 90)]
+    lines.append(
+        f"| {ctype} | {r['one_time_share_churn']:.2%} | {r['one_time_share_retained']:.2%} |"
+    )
+lines += [
     "",
-    "## 4. Recency 分布（主 cutoff，距末次购买天数）",
+    "## 5. Recency 分布（主 cutoff，距末次购买天数）",
     "",
-    f"- P25：**{main_result['recency_p25']:.1f} 天**",
-    f"- 中位数：**{main_result['recency_median']:.1f} 天**",
-    f"- P75：**{main_result['recency_p75']:.1f} 天**",
-    "- 用于校验 90 天标签窗：若中位数远小于 90 天，说明多数客户仍在活跃期内，90 天窗口可能过宽。",
+    "| cohort_type | P25 | 中位数 | P75 |",
+    "|---|---:|---:|---:|",
+]
+for ctype in COHORT_TYPES:
+    r = results[(ctype, MAIN_CUTOFF, 90)]
+    lines.append(
+        f"| {ctype} | {r['recency_p25']:.1f} | {r['recency_median']:.1f} | {r['recency_p75']:.1f} |"
+    )
+lines += [
     "",
-    "## 5. 泄漏自检",
+    "## 6. 时间窗约束确认（结构保证）",
     "",
-    f"- 特征窗最大交易时间：**{main_result['max_feature_ts']}**",
-    f"- 主 cutoff：**{MAIN_CUTOFF}**",
-    f"- 是否严格小于 cutoff（必须为真）：**{main_result['leakage_free']}**",
-    "- 标签构造只用了标签窗内的交易存在性；`is_one_time`、`recency_days` 均只取特征窗，未使用未来信息。",
+    f"- 特征窗由 `< cutoff` 过滤构造，最大交易时间 {main_full['max_feature_ts']}，主 cutoff {MAIN_CUTOFF}："
+    f"约束成立 = **{main_full['window_constraint_holds']}**。",
+    "- 这是结构性保证，不是真正的泄漏测试——因为 `feat` 本来就是用 `< cutoff` 过滤出来的，该检查恒为真。",
+    "- **真正的泄漏测试放到 D3 建模阶段**：用「打乱标签窗后 AUC 是否仍高」「去掉 recency 特征后 AUC 掉多少」来验证。",
     "",
-    "## 6. 验收对照",
+    "## 7. 删失方向与结论",
     "",
-    f"- 主 90 天流失率 **{main_result['churn_rate']:.2%}**，目标区间 50%–80%："
-    + ("通过" if 0.50 <= main_result["churn_rate"] <= 0.80 else "不通过（按真实结果报告，不调整清洗规则）"),
-    "- 三个 cutoff 流失率波动：" + ", ".join(f"{r['churn_rate']:.2%}" for r in rolling),
-    f"- 泄漏自检：{'通过' if all(r['leakage_free'] for r in rolling) else '不通过'}",
+    "- 右删失会把「未观测到的后续购买」误判为 churn，方向上是**高估**流失率。",
+    f"- 主 cutoff full cohort 实测：90 天 {main_full['churn_rate']:.2%}，120 天 {main_full_120['churn_rate']:.2%}（"
+    + ("完整观测" if main_full_120["label_window_fully_observed"] else "右删失")
+    + "）。",
+    f"- 9 月 cutoff full cohort 实测：60 天 {sep_full_60['churn_rate']:.2%}，90 天 {sep_full_90['churn_rate']:.2%}，120 天 {sep_full_120['churn_rate']:.2%}（右删失）。",
+    f"- 结论：9 月 120 天虽右删失，实测 {sep_full_120['churn_rate']:.2%} 仍低于 90 天的 {sep_full_90['churn_rate']:.2%}，"
+    "说明多出的 30 天带回的真实回归客户多于删失带来的偏差；不能把 120 天数字直接当作更高流失率解读。",
     "",
-    "## 7. 限制",
+    "## 8. 验收对照",
+    "",
+    f"- 主 90 天流失率（full）**{main_full['churn_rate']:.2%}**；full cohort 区间 {min(rates_90['full']):.2%}–{max(rates_90['full']):.2%}，"
+    f"active cohort 区间 {min(rates_90['active']):.2%}–{max(rates_90['active']):.2%}；"
+    "流失率是窗口季节的函数，单点数字不再作为唯一验收依据。",
+    f"- 时间窗约束：{'通过' if all(r['window_constraint_holds'] for r in results.values()) else '不通过'}（结构保证，非泄漏测试）。",
+    "- 本轮未做 churn / uplift 建模，未改清洗规则，未动 `requirements/`。",
+    "",
+    "## 9. 限制",
     "",
     "- 这是 B2B 礼品批发商，客户复购间隔长，流失定义对窗口长度敏感。",
-    "- 120 天窗口右删失； Guest 订单不进入 cohort，可能低估整体流失。",
-    "- 本轮只做标签构造与审计，不进行 churn / uplift 建模。",
+    "- Guest 订单不进入 cohort，可能低估整体流失；120 天窗口在 9 月 cutoff 下右删失。",
+    "- 主模型使用 active cohort，full cohort 仅作对照与外推验证。",
 ]
 OUT.write_text("\n".join(lines), encoding="utf-8")
 
-print("Rolling cutoffs (90d):")
-for r in rolling:
-    print(
-        f"  {r['cutoff'].date()}: cohort={r['cohort_size']:,}, churn={r['churn_count']:,}, rate={r['churn_rate']:.2%}"
-    )
-print("Window sensitivity:")
-for r in sensitivity:
-    print(f"  {(r['label_end'] - r['cutoff']).days}d: rate={r['churn_rate']:.2%}, fully_observed={r['label_window_fully_observed']}")
-print(f"One-time share: churn={main_result['one_time_share_churn']:.2%}, retained={main_result['one_time_share_retained']:.2%}")
-print(f"Recency median/P25/P75: {main_result['recency_median']:.1f}/{main_result['recency_p25']:.1f}/{main_result['recency_p75']:.1f}")
-print(f"Leakage free: {main_result['leakage_free']}")
+print(f"Main cutoff: {MAIN_CUTOFF.date()} (role: {CUTOFF_ROLES[MAIN_CUTOFF]})")
+for c in CUTOFFS:
+    for ctype in COHORT_TYPES:
+        r = results[(ctype, c, 90)]
+        print(
+            f"  {c.date()} {ctype:6s}: cohort={r['cohort_size']:,}, churn={r['churn_count']:,}, rate={r['churn_rate']:.2%}"
+        )
+print(f"90d range (full): {min(rates_90['full']):.2%}-{max(rates_90['full']):.2%}")
 print(f"Wrote {OUT}")
