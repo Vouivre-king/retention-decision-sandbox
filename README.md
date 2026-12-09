@@ -17,7 +17,10 @@
 
 - 早期用合成数据验证 pipeline，正式案例使用 **UCI Online Retail II**；两者跑的是同一套脚本。
 - `data/synthetic/` 已降级为**回归测试数据**：`synthetic_transactions.csv` 与 `generate_synthetic.py`（固定种子 20261209，纯合成），不再作为主数据源。
-- 正式案例数据源为 **UCI Online Retail II** 公开数据集（Customer ID 已匿名编码）。
+- **正式数据源**：UCI Online Retail II（数据集 ID 502，DOI 10.24432/C5CG6D），原始记录为 UK 非实体零售商 2009-12-01 至 2011-12-09 的交易，客户为批发商而非 C 端消费者。
+- **镜像下载地址**：`https://cdn.jsdelivr.net/gh/allanvc/onlineretail2@master/data/onlineretail2.rda`。UCI 直连限流且不支持断点续传，故使用该同表再分发；**授权 CC BY 4.0**，可再分发，署名见本段。
+- **校验方式**：加载时硬断言 **1,067,371 行 / 8 列**（`Invoice, StockCode, Description, Quantity, InvoiceDate, Price, CustomerID, Country`），与 UCI 官方两个 sheet（525,461 + 541,910）合计一致；行数或 schema 漂移即报错，不用改动数据。
+- **原始数据不入库**：`data/raw/`、`*.rda`、`*.parquet` 均被 `.gitignore` 排除；仓库只保留加载与清洗脚本、体检与漏斗报告。
 - 干预日志为合成数据，将在 README 与报告中明确标注 `synthetic`，不声称来自真实 A/B 实验。
 - 仓库不包含任何真实客户数据、企业内部原始数据或个人隐私信息。
 - 所有对外截图中的营收必须使用指数化（基准期 = 100）或区间/比例表达，不出现真实公司名、订单号、手机号或精确营收。
