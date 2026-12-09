@@ -15,8 +15,9 @@
 
 ## 数据来源与合规声明
 
-- 仓库内的 `data/raw/synthetic_transactions.csv` 由 `data/generate_synthetic.py` 以固定随机种子生成，**纯合成数据，仅用于打通流程**。
-- 正式案例将替换为 **UCI Online Retail II** 公开数据集（customerID 已匿名编码）。
+- 早期用合成数据验证 pipeline，正式案例使用 **UCI Online Retail II**；两者跑的是同一套脚本。
+- `data/synthetic/` 已降级为**回归测试数据**：`synthetic_transactions.csv` 与 `generate_synthetic.py`（固定种子 20261209，纯合成），不再作为主数据源。
+- 正式案例数据源为 **UCI Online Retail II** 公开数据集（Customer ID 已匿名编码）。
 - 干预日志为合成数据，将在 README 与报告中明确标注 `synthetic`，不声称来自真实 A/B 实验。
 - 仓库不包含任何真实客户数据、企业内部原始数据或个人隐私信息。
 - 所有对外截图中的营收必须使用指数化（基准期 = 100）或区间/比例表达，不出现真实公司名、订单号、手机号或精确营收。
@@ -26,9 +27,9 @@
 
 ```
 data/
+  synthetic/           # 回归测试数据（不入库）
   raw/                 # 原始数据（不入库）
   processed/           # 清洗后数据（不入库）
-  generate_synthetic.py
 notebooks/             # SQL 与 Jupyter 分析流程
 requirements/          # 需求工程文档
 app/                   # Streamlit 看板
@@ -40,8 +41,8 @@ outputs/               # 英文 memo、deck、简历表述
 ```bash
 pip install -r requirements.txt
 
-# 1. 生成合成交易数据（仅用于流程验证）
-python data/generate_synthetic.py
+# 1. 回归测试：重新生成合成交易数据（非主数据源）
+python data/synthetic/generate_synthetic.py
 
 # 2. 运行 SQL 数据准备
 python notebooks/run_01_prep.py

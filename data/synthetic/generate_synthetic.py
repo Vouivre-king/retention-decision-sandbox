@@ -1,7 +1,7 @@
 """Generate synthetic retail transactions for pipeline smoke-testing.
 
 Fixed seed. Pure synthetic data. No real customer or internal data.
-Replace with UCI Online Retail II for the final case.
+Retained as pipeline regression test data after the UCI Online Retail II switch.
 
 Each customer is generated as a sequence of purchase events:
 a staggered first-purchase day, exponentially spaced repeats, and a
@@ -45,8 +45,8 @@ def customer_purchase_days(rng, n_days, churner):
 
 def main() -> None:
     rng = np.random.default_rng(SEED)
-    root = Path(__file__).resolve().parents[1]
-    out = root / "data" / "raw" / "synthetic_transactions.csv"
+    root = Path(__file__).resolve().parents[2]
+    out = root / "data" / "synthetic" / "synthetic_transactions.csv"
     out.parent.mkdir(parents=True, exist_ok=True)
 
     n_days = (END - START).days
