@@ -20,6 +20,8 @@ RAW_PARQUET = ROOT / "data" / "raw" / "online_retail_ii.parquet"
 CLEAN = ROOT / "data" / "processed" / "uci_clean.parquet"
 OUT_IMP = ROOT / "data" / "processed" / "feature_importance.parquet"
 OUT_META = ROOT / "data" / "processed" / "pipeline_summary.parquet"
+OUT_AUC = ROOT / "data" / "processed" / "auc_summary.parquet"
+SCORES = ROOT / "data" / "processed" / "churn_scores.parquet"
 
 
 def export_importance():
@@ -52,5 +54,30 @@ def export_meta():
     print(f"meta: {meta.iloc[0].to_dict()}")
 
 
+def export_auc():
+    """预计算外推 AUC（整体 + 全新客户），看板只读数字，渲染路径不依赖 sklearn。
+
+    全新客户 = external 中不属于 train 的 605 人（口径同 PROJECT_STATE §3，
+    不是"不属于 full"的 351 人）。AUC 与 churn_model_report.md 一致。
+    """
+    from sklearn.metrics import roc_auc_score
+
+    s = pd.read_parquet(SCORES)
+    ext = s[s["cohort"] == "external"].copy()
+    train_ids = set(s.loc[s["cohort"] == "train", "customer_id"])
+    new = ext[~ext["customer_id"].isin(train_ids)]
+    auc = pd.DataFrame([{
+        "overall": float(roc_auc_score(ext["churn"], ext["churn_prob_external"])),
+        "new_n": len(new),
+        "new": float(roc_auc_score(new["churn"], new["churn_prob_external"])),
+    }])
+    assert round(auc.loc[0, "overall"], 3) == 0.767, auc
+    assert int(auc.loc[0, "new_n"]) == 605, auc
+    assert round(auc.loc[0, "new"], 3) == 0.639, auc
+    auc.to_parquet(OUT_AUC, index=False)
+    print(f"auc: {auc.iloc[0].to_dict()}")
+
+
 export_importance()
 export_meta()
+export_auc()

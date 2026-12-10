@@ -21,6 +21,7 @@ REQUIRED = {
     "churn_labels_full.parquet": "notebooks/04_churn_label_audit.py",
     "feature_importance.parquet": "notebooks/11_export_dashboard_inputs.py",
     "pipeline_summary.parquet": "notebooks/11_export_dashboard_inputs.py",
+    "auc_summary.parquet": "notebooks/11_export_dashboard_inputs.py",
 }
 
 
@@ -163,17 +164,18 @@ def decile_lift():
     return out
 
 
+@st.cache_data(show_spinner=False)
 def external_auc():
-    """整体与全新客户 AUC 实时重算（全新 = external 中不属 train 的 605 人）。"""
-    from sklearn.metrics import roc_auc_score
-    s = scores()
-    ext = s[s["cohort"] == "external"].copy()
-    train_ids = set(s.loc[s["cohort"] == "train", "customer_id"])
-    new = ext[~ext["customer_id"].isin(train_ids)]
+    """读预计算 AUC，渲染路径不依赖机器学习库。
+
+    由 notebooks/11_export_dashboard_inputs.py 算好写入 auc_summary.parquet；
+    "全新客户" = external 中不属 train 的 605 人（口径同 PROJECT_STATE §3）。
+    """
+    row = _read("auc_summary.parquet").iloc[0]
     return {
-        "overall": float(roc_auc_score(ext["churn"], ext["churn_prob_external"])),
-        "new_n": len(new),
-        "new": float(roc_auc_score(new["churn"], new["churn_prob_external"])),
+        "overall": float(row["overall"]),
+        "new_n": int(row["new_n"]),
+        "new": float(row["new"]),
     }
 
 

@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app"))
 
 import data_loader as dl  # noqa: E402
+import simulator as sim  # noqa: E402
 from theme import COLORS, kpi_card, what_so_what  # noqa: E402
 
 st.set_page_config(page_title="Retention Decision Sandbox", layout="wide")
@@ -45,7 +46,7 @@ st.caption(
 
 tab1, tab2, tab3, tab4 = st.tabs([
     "KPI Monitoring", "Risk & Segments",
-    "Scenario Simulator (next batch)", "Recommendations (next batch)",
+    "Scenario Simulator", "Recommendations",
 ])
 
 
@@ -213,8 +214,77 @@ with tab2:
         unsafe_allow_html=True)
 
 
+# =============================================================== Tab3
 with tab3:
-    st.info("Scenario Simulator — coming in the next batch (Tab3: parameter sliders).")
+    st.subheader("Scenario Simulator")
+    st.caption(
+        "All parameters are ASSUMPTIONS. uplift is a saturating response curve, "
+        "NOT a churn probability and NOT an individual-level uplift estimate. "
+        "See roi_report.md / uplift_appendix.md.")
+    c1, c2 = st.columns(2)
+    with c1:
+        budget = st.slider("Budget (GBP)", 1000, 25000, 8000, step=1000, key="budget")
+        discount = st.slider("Discount face value (GBP)", 5, 60, 20, step=1, key="discount")
+        redemption = st.slider("Redemption rate", 0.1, 0.7, 0.35, step=0.01, key="redemption")
+    with c2:
+        contact_cost = st.slider("Contact cost (GBP)", 0.5, 8.0, 2.5, step=0.1, key="contact")
+        gross_margin = st.slider("Gross margin", 0.15, 0.60, 0.35, step=0.01, key="margin")
+        response_cap = st.slider("Response cap (Hillstrom-anchored)", 0.005, 0.44, 0.12,
+                                 step=0.005, key="cap")
+    st.caption("Response-cap range [0.005, 0.44] is anchored to the real Hillstrom "
+               "A/B effect; see uplift_report.md section 8. 0.12 is an ASSUMPTION demo point.")
+
+    params = sim.default_params()
+    params["discount_face"]["value"] = float(discount)
+    params["redemption_rate"]["value"] = float(redemption)
+    params["contact_cost"]["value"] = float(contact_cost)
+    params["gross_margin"]["value"] = float(gross_margin)
+    params["response_cap"]["value"] = float(response_cap)
+    table = sim.customer_table()
+    scenes = sim.run_scenarios(budget, table, params)
+
+    res = pd.DataFrame([
+        {"Strategy": scenes[s]["label"],
+         "Incremental profit (GBP)": scenes[s]["incremental_profit"],
+         "ROI": scenes[s]["roi"],
+         "Reached": scenes[s]["reached"]}
+        for s in sim.STRATEGIES
+    ])
+    st.dataframe(res.assign(
+        **{"Incremental profit (GBP)": res["Incremental profit (GBP)"].map(lambda x: f"{x:,.0f}"),
+           "ROI": res["ROI"].map(lambda x: f"{x:.2f}")}),
+        hide_index=True, width="stretch")
+    st.markdown(what_so_what(
+        f"At {budget:,} GBP, C minus B profit = {scenes['c_minus_b']:,.0f} GBP.",
+        "Ranking quality — not cost tuning — decides whether targeting beats dispersion."),
+        unsafe_allow_html=True)
+
+    threshold = sim.breakeven_cap(budget, params, table)
+    verdict = sim.cap_verdict(response_cap, threshold)
+    th_txt = f"{threshold:.4f}" if threshold is not None else "outside [0.005, 0.44]"
+    if verdict == "no-go":
+        verdict_line = (
+            f"VERDICT: current response_cap = {response_cap:.3f} &lt; threshold {th_txt} "
+            "→ NO-GO — not investing is better under current assumptions.")
+    elif verdict == "go":
+        verdict_line = (
+            f"VERDICT: current response_cap = {response_cap:.3f} ≥ threshold {th_txt} "
+            "→ GO — uplift-first (C) is feasible under current assumptions.")
+    else:
+        verdict_line = (
+            f"VERDICT: current response_cap = {response_cap:.3f}, threshold {th_txt} "
+            "→ conclusion unchanged across the whole anchored range.")
+    st.markdown(
+        f'<div style="background:#eff6ff;border-left:4px solid #2e6f9e;'
+        f'padding:10px 14px;margin:10px 0;font-weight:600;">{verdict_line}</div>',
+        unsafe_allow_html=True)
+    st.markdown(what_so_what(
+        f"C profit {scenes['C_uplift_first']['incremental_profit']:,.0f} GBP "
+        f"({'&gt;' if scenes['c_better_than_nothing'] else '≤'} 0).",
+        "Cross the threshold with the cap slider to see the decision flip in real time."),
+        unsafe_allow_html=True)
+
+
 with tab4:
     st.info("Recommendations — coming in the next batch (Tab4: action list).")
 
