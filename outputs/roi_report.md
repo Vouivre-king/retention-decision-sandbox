@@ -124,3 +124,11 @@ C 策略利润在 **8,000 GBP** 达到峰值 **6,838 GBP**（1,000–25,000 GBP�
 - 「预期挽回人数」是概率求和，不是观测结果；ROI 不可当作真实业务预测。
 - 客户价值用 `avg_order_value × gross_margin` 近似，未建模多次复购与长期 CLV。
 - 未做 Streamlit 看板（下一批 D6）；本轮只锁模拟器骨架与决策逻辑。
+
+## 7. uplift 来源对比（assumed vs hillstrom_transferred）
+
+> 两种来源不可直接比绝对值：assumed 是假设响应函数，hillstrom_transferred 是真实 A/B 迁移后乘 ε 的模拟。
+- `uplift_source=assumed`（本文件第 1–6 节）：全部参数 ASSUMPTION，信息质量翻转点 ρ≈0.03（Part A 修正后）。
+- `uplift_source=hillstrom_transferred`（`outputs/uplift_report.md`）：Hillstrom Qini 0.092 > 0，迁移折损 ε∈[0,1] 由 [0.0, 0.2, 0.4, 0.6, 0.8, 1.0] 扫描，UCI 侧排序结论随 ε 变化。
+- 诚实边界：任何 UCI 侧 uplift 数字都标注「从 Hillstrom 迁移、含 ε」，不写成「UCI 客群估计」。
+- 三者共同结论：C 策略的价值来自排序信息质量，不是来自某个固定参数值；信息质量归零时 C 退化为随机。
