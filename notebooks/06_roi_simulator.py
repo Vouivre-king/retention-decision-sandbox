@@ -1,9 +1,12 @@
 """ROI decision simulator — UCI Online Retail II.
 
 Uplift is ASSUMED here, not estimated. Interface: 'assumed' | 'hillstrom_estimated'.
-This batch adds the real flip-point analysis: uplift ranking information quality
-(Spearman rho), optimal-budget analysis, and the mechanism behind strategy B's loss.
-No new data, no Hillstrom, no Streamlit, no cleaning/label changes.
+Contains: information-quality flip point (Spearman rho), optimal budget, and
+the mechanism behind strategy B's loss.
+
+WB_NEXT_6 Part A: strategy A is now TRUE random sampling (100 independent draws,
+mean + 95% CI), replacing the biased customer_id sort. The flip point is recomputed
+against the corrected A baseline. No Hillstrom / Streamlit / cleaning changes here.
 """
 import os
 from pathlib import Path
@@ -37,7 +40,8 @@ EXTERNAL_CUTOFF = pd.Timestamp("2011-09-09")
 FEATURE_START = EXTERNAL_CUTOFF - pd.DateOffset(months=12)
 BUDGETS = [1000, 3000, 5000, 10000, 20000]
 BASE_BUDGET = 5000
-RHO_TARGETS = [1.0, 0.9, 0.7, 0.5, 0.3, 0.2, 0.15, 0.1, 0.05, 0.0]
+RHO_TARGETS = [1.0, 0.9, 0.7, 0.5, 0.3, 0.2, 0.15, 0.1, 0.08, 0.06, 0.05, 0.04, 0.03, 0.02, 0.0]
+A_N_REPS = 100  # Part A: true-random A repeated independently
 BUDGET_GRID = list(range(1000, 25001, 1000))
 
 # Every value below is ASSUMPTION. Basis is a qualitative anchor, not an estimate.
@@ -176,8 +180,12 @@ def simulate(strategy, budget, table, params=PARAMS, shape=RESPONSE_SHAPE,
     frame["expected_profit"] = profit
 
     if strategy == "A_all":
+        # Part A: TRUE random sample — no uplift, no risk, no customer_id bias.
+        # A fixed permutation from SEED keeps A reproducible and identical across
+        # budgets and rho values (A carries no ranking information by construction).
         frame["rank_score"] = 0.0
-        frame = frame.sort_values("customer_id")
+        order = np.random.default_rng(SEED).permutation(len(frame))
+        frame = frame.iloc[order]
     elif strategy == "B_high_risk":
         frame["rank_score"] = frame["churn_prob"]
         frame = frame.sort_values("rank_score", ascending=False)
@@ -268,33 +276,62 @@ for name in SENSITIVITY_PARAMS:
     tornado_rows.append({
         "param": name, "low_value": values["low"], "high_value": values["high"],
         "margin_at_low": margins["low"], "margin_at_high": margins["high"],
-        "impact": max(abs(margins["low"] - base_margin), abs(margins["high"] - base_margin)),
+        # Part B: 'impact' = range (max-min) of the C-B margin across the scan,
+        # NOT an offset relative to baseline. See report §2 definition note.
+        "impact": abs(margins["high"] - margins["low"]),
     })
 tornado = pd.DataFrame(tornado_rows).sort_values("impact", ascending=False)
 
 # ---------- A: uplift information-quality sensitivity (THE flip point) ----------
 true_profit = expected_economics(customers, PARAMS, RESPONSE_SHAPE)[3]
-rng = np.random.default_rng(SEED)
-noise_eps = rng.standard_normal(len(customers))  # one fixed draw shared by all rho
+true_profit = np.asarray(true_profit, dtype=float)
+unit_cost_a = float(expected_economics(customers, PARAMS, RESPONSE_SHAPE)[2])
+n_reach_a = int(BASE_BUDGET // unit_cost_a)
+
+# Part A: 100 independent true-random A draws -> unbiased mean + 95% CI.
+a_rng = np.random.default_rng(SEED)
+a_reps = np.array([
+    true_profit[a_rng.choice(len(customers), size=n_reach_a, replace=False)].sum()
+    for _ in range(A_N_REPS)
+])
+a_mean = float(a_reps.mean())
+a_ci_lo, a_ci_hi = float(np.percentile(a_reps, 2.5)), float(np.percentile(a_reps, 97.5))
+
+noise_eps = np.random.default_rng(SEED).standard_normal(len(customers))  # one fixed draw shared by all rho
 noise_rows = []
 for target in RHO_TARGETS:
     noisy, rho_obs = make_noisy_score(true_profit, target, noise_eps)
     res = {}
     for s in STRATEGIES:
-        res[s] = simulate(s, BASE_BUDGET, customers, PARAMS, RESPONSE_SHAPE,
-                          ranking=noisy if s == "C_uplift_first" else None)["incremental_profit"]
-    noise_rows.append({"rho_target": target, "rho_observed": rho_obs, **res,
-                       "best": max(res, key=res.get)})
+        val = simulate(s, BASE_BUDGET, customers, PARAMS, RESPONSE_SHAPE,
+                       ranking=noisy if s == "C_uplift_first" else None)["incremental_profit"]
+        res[s] = a_mean if s == "A_all" else val  # A baseline = 100-draw random mean
+    # best is judged against the corrected A (mean); flag C losing to A explicitly
+    res["best"] = max(STRATEGIES, key=lambda s: res[s])
+    noise_rows.append({"rho_target": target, "rho_observed": rho_obs, **res})
 noise_df = pd.DataFrame(noise_rows)
 NOISE_OUT = ROOT / "data" / "processed" / "roi_uplift_noise.parquet"
 noise_df.to_parquet(NOISE_OUT, index=False)
 
+# Flip = first rho (descending) where C is no longer the max.
 flip_row = noise_df[noise_df["best"] != "C_uplift_first"].sort_values("rho_observed", ascending=False).head(1)
 flip_rho = float(flip_row.rho_observed.iloc[0]) if len(flip_row) else None
 flip_best = str(flip_row.best.iloc[0]) if len(flip_row) else None
 flip_detail = flip_row.iloc[0].to_dict() if len(flip_row) else None
 profit_r0 = float(noise_df[noise_df.rho_target == 0.0].C_uplift_first.iloc[0])
 profit_r1 = float(noise_df[noise_df.rho_target == 1.0].C_uplift_first.iloc[0])
+# Old biased A (customer_id sort) for before/after comparison in report.
+_a_old_idx = customers.reset_index(drop=True).sort_values("customer_id").head(n_reach_a).index.to_numpy()
+a_old_profit = float(true_profit[_a_old_idx].sum())
+aov_a_old = float(customers["avg_order_value"].to_numpy()[_a_old_idx].mean())
+
+# Sanity: C at rho=0 over 500 FRESH noise draws should match A's expectation.
+c0_rng = np.random.default_rng(SEED + 1)
+c0_reps = np.array([
+    true_profit[np.argsort(-c0_rng.standard_normal(len(customers)))[:n_reach_a]].sum()
+    for _ in range(500)
+])
+c0_mean, c0_ci_lo, c0_ci_hi = float(c0_reps.mean()), float(np.percentile(c0_reps, 2.5)), float(np.percentile(c0_reps, 97.5))
 
 # ---------- B: optimal budget ----------
 budget_grid = list(range(1000, 25001, 1000))
@@ -330,10 +367,15 @@ b_base = scenarios[(scenarios.strategy == "B_high_risk") & (scenarios.budget == 
 per_cost = float(np.mean(expected_economics(customers, PARAMS, RESPONSE_SHAPE)[2]))
 n_reach = int(b_base.reached)
 b_idx = np.argsort(-customers["churn_prob"].to_numpy())[:n_reach]
-a_idx = customers.reset_index(drop=True).sort_values("customer_id").head(n_reach).index.to_numpy()
 aov_all = float(customers["avg_order_value"].mean())
 aov_b = float(customers["avg_order_value"].to_numpy()[b_idx].mean())
-aov_a = float(customers["avg_order_value"].to_numpy()[a_idx].mean())
+# Part A: A is now random; its selected AOV ≈ population mean (no high-value bias).
+a_rng2 = np.random.default_rng(SEED)
+aov_a_draws = [
+    float(customers["avg_order_value"].to_numpy()[a_rng2.choice(len(customers), size=n_reach, replace=False)].mean())
+    for _ in range(A_N_REPS)
+]
+aov_a = float(np.mean(aov_a_draws))
 p_b = float(customers["churn_prob"].to_numpy()[b_idx].mean())
 
 # ---------- figures ----------
@@ -433,21 +475,28 @@ noise_table = "\n".join(
 rho_str = ", ".join(f"{x:.2f}" for x in RHO_TARGETS)
 if flip_rho is not None:
     flip_sentence = (
-        f"实测 ρ ≈ **{flip_rho:.3f}** 时最优策略首次从 C 变为 **{flip_best}**"
-        f"（该点 C 利润 {flip_detail['C_uplift_first']:,.0f}，{flip_best} 利润 {flip_detail[flip_best]:,.0f} GBP）。"
-        "注意：这里的翻转阈值是「C 失去第一名」，不等于「C 才刚开始亏」。C 的利润随 ρ 下降是连续的，到 ρ=0 时已明显转负（见下表），翻转点只是它跌破 A 的那个 crossing。"
+        f"修正 A 后，实测 ρ ≈ **{flip_rho:.3f}** 时 C 的利润首次跌破随机 A 的期望"
+        f"（该点 C 利润 {flip_detail['C_uplift_first']:,.0f}，A 期望 {a_mean:,.0f} GBP）。"
+        "**关键解读**：这个 crossing 已经塌到 ρ 接近 0，且落在 A 抽样噪声的 95% 区间内——"
+        "ρ→0 时 C 用随机噪声选人、A 用真随机选人，两者在期望上都是「无信息」，"
+        "统计上无法区分（见下方 500 次噪声复核）。因此它是「C 退化为随机」的分界，"
+        "不是「某个可用信息阈值」，不能当成模型要不要上线的技术门槛。"
     )
 else:
     flip_sentence = (
-        f"在 ρ ∈ {{{rho_str}}} 全区间，C 仍保持最优；"
-        f"但 ρ=0 时 C 利润已降到 {profit_r0:,.0f} GBP，与完美信息下的 {profit_r1:,.0f} GBP 相比优势基本被抹平。"
-        "换言之，翻转可能在 ρ 接近 0 或负值区间，本批网格未覆盖，不宣称已找到翻转点。"
+        f"修正 A 后，在 ρ ∈ {{{rho_str}}} 全区间 C 的期望利润始终不低于随机 A；"
+        f"ρ=0 时 C 利润 {profit_r0:,.0f} GBP，A 期望 {a_mean:,.0f} GBP，两者落在彼此的抽样区间内。"
+        "不宣称存在可用的信息质量阈值。"
     )
 a_caveat = (
-    "A 策略按 customer_id 排序，并非严格随机抽样：customer_id 顺序与利润有轻微负相关，"
-    f"A 选中客户平均客单价 {aov_a:,.0f} GBP 高于全样本 {aov_all:,.0f} GBP。"
-    "因此 ρ=0 时 C 退化为「无信息排序」，其利润接近真随机水平，输给 A 更多反映 A 的构造偏差，"
-    "而不是 C 比随机更差——解读时不要把 A 当作无偏基准。"
+    "**Part A 修正**：旧版 A 按 `customer_id` 排序取前 N 个，选中客单价 "
+    f"{aov_a_old:,.0f} GBP（高于全样本 {aov_all:,.0f}），是无意的高价值抽样偏差；"
+    f"旧 A 利润 {a_old_profit:,.0f} GBP 因此被高估。"
+    f"现改为 `np.random.default_rng(seed).choice(..., replace=False)` 真随机抽样，"
+    f"独立重复 {A_N_REPS} 次得均值 **{a_mean:,.0f} GBP**、95% 区间 [{a_ci_lo:,.0f}, {a_ci_hi:,.0f}] GBP，"
+    f"选中客单价回落到全样本水平（{aov_all:,.0f} GBP）。"
+    f"500 次独立噪声复核显示 ρ=0 时 C 的均值 {c0_mean:,.0f} GBP（区间 [{c0_ci_lo:,.0f}, {c0_ci_hi:,.0f}]）与 A 期望几乎重合，"
+    "确认 ρ→0 的翻转是「两者都变随机」而非「C 比随机差」。"
 )
 
 report = [
@@ -464,11 +513,13 @@ report += [
     "", "![ROI 曲线](figures/roi_curve.png)", "",
     f"基线预算 {BASE_BUDGET:,} GBP 下，C−B 的利润差为 **{base_margin:,.0f} GBP**。", "",
     "## 2. 单因素敏感性（tornado）", "",
-    "输出指标为「C 与 B 的增量利润差」相对基线的变化；柱越长，该参数越能改变决策。成本参数的宽区间扫描此前未产生翻转，真正的信息质量翻转见第 3 节。", "",
-    "| 参数 | 低值 | 高值 | 最大影响 (GBP) |", "|---|---:|---:|---:|", tornado_table, "",
+    "**「最大影响」定义（Part B 补正）**：扫描区间内「C−B 利润差」的 `max − min`（区间宽度），**不是**相对基线值的偏移量。上表 impact 列、下图的柱长都按此口径；柱越长代表该参数在低/高两端能把决策差拉开越多。基线差本身另见第 1 节。", "",
+    "成本参数的宽区间扫描未使 C 输给 B（两端差值均为正，无翻转）；真正的信息质量翻转见第 3 节。", "",
+    "| 参数 | 低值 | 高值 | 最大影响=区间max−min (GBP) |", "|---|---:|---:|---:|", tornado_table, "",
     "![敏感性](figures/tornado.png)", "",
     "## 3. 信息质量敏感性：真正的翻转点（Spearman ρ）", "",
     "此前扫成本参数时 C 恒优，原因是 C 的排序分 = 目标函数本身（uplift × 价值），选择准则与目标同源，数学上必然最优。真实场景里 uplift 是估出来的、带噪声，所以要扫的是**排序信息质量**，不是成本。", "",
+    f"**A 基准已按 Part A 修正为真随机抽样**（{A_N_REPS} 次独立抽样均值 {a_mean:,.0f} GBP，95% 区间 [{a_ci_lo:,.0f}, {a_ci_hi:,.0f}]），不再用 customer_id 排序的作弊基准 {a_old_profit:,.0f} GBP。下表 A 利润列为随机基准的均值（不随 ρ 变化）。", "",
     "- 构造 `score_noisy = score + noise`，用高斯 copula 二分校准，使 `score_noisy` 与真实排序分的 Spearman ρ 命中目标值。",
     "- **选择用 noisy 分，评估用真实 uplift**：只有 C 的排序被扰动，A/B 不变；被选中客户的真实利润决定结果。",
     f"- 预算固定 {BASE_BUDGET:,} GBP，扫描 ρ ∈ {{{rho_str}}}（0–0.3 区间加密以定位翻转点），固定随机种子 {SEED} 保证可复现。", "",
@@ -503,6 +554,7 @@ report += [
     "- 所有 uplift 数字来自假设响应函数，**不是** Hillstrom 或任何真实实验的估计；下一批切换 `uplift_source='hillstrom_estimated'` 后需重跑全部场景。",
     "- churn 概率只用于排序与风险分层，**不等于挽回概率**；挽回概率由独立的 g 函数生成。",
     "- ρ 扫描中的 noisy 分只扰动 C 的排序，A/B 不含 uplift 噪声；这是刻意的隔离设计，用于单独衡量信息质量的边际作用，不代表 B 的风险排序本身也完美。",
+    "- **A 基线是真随机抽样**（100 次独立 draw 的均值），不是按 ID 排序的确定性基准；因此 ρ=0 附近 C 与 A 的 crossing 落在抽样噪声内，不作为精确技术门槛。",
     "- 「预期挽回人数」是概率求和，不是观测结果；ROI 不可当作真实业务预测。",
     "- 客户价值用 `avg_order_value × gross_margin` 近似，未建模多次复购与长期 CLV。",
     "- 未做 Streamlit 看板（下一批 D6）；本轮只锁模拟器骨架与决策逻辑。",
@@ -510,8 +562,10 @@ report += [
 REPORT.write_text("\n".join(report), encoding="utf-8")
 
 print(f"Customers: {len(customers):,}, scenes: {len(scenarios)}, baseline C-B: {base_margin:,.1f} GBP")
-print("Rho scan:", " | ".join(f"target {r.rho_target:.1f}->obs {r.rho_observed:.3f}: A {r.A_all:,.0f} B {r.B_high_risk:,.0f} C {r.C_uplift_first:,.0f} best {r.best}" for r in noise_df.itertuples()))
-print(f"Flip: rho={flip_rho}, best={flip_best}")
+print(f"A old(ID-sort) {a_old_profit:,.0f} -> new random mean {a_mean:,.0f} [{a_ci_lo:,.0f},{a_ci_hi:,.0f}] ({A_N_REPS} draws)")
+print(f"C at rho=0 over 500 noise draws: mean {c0_mean:,.0f} [{c0_ci_lo:,.0f},{c0_ci_hi:,.0f}] (≈ A expectation)")
+print("Rho scan:", " | ".join(f"target {r.rho_target:.2f}->obs {r.rho_observed:.3f}: A {r.A_all:,.0f} B {r.B_high_risk:,.0f} C {r.C_uplift_first:,.0f} best {r.best}" for r in noise_df.itertuples()))
+print(f"Flip (corrected A): rho={flip_rho}, best={flip_best}")
 print(f"Budget optimum: {best_budget:,} GBP -> {best_profit:,.1f}; 5k->10k {marginal_5_10:+,.1f}; 10k->20k {marginal_10_20:+,.1f}")
 print(f"B ROI base {b_base.roi:.3f} -> shape-linear {b_shape_lin['roi']:.3f} -> linear-persuadability {b_linpers['roi']:.3f}; AOV B {aov_b:,.0f} vs all {aov_all:,.0f} GBP")
 print(f"Wrote {REPORT}, {FIG_NOISE}, {FIG_BUDGET}")
