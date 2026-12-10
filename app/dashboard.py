@@ -285,8 +285,47 @@ with tab3:
         unsafe_allow_html=True)
 
 
+# =============================================================== Tab4
 with tab4:
-    st.info("Recommendations — coming in the next batch (Tab4: action list).")
+    st.markdown(
+        '<div style="background:#fff7ed;border:1px solid #fdba74;border-radius:8px;'
+        'padding:10px 14px;color:#9a3412;font-size:0.9em;">'
+        '<b>Disclaimer</b>: Illustrative list generated from a portfolio project. '
+        'Not for real outreach.</div>',
+        unsafe_allow_html=True)
+    st.subheader("Recommended contact list")
+    # 目标触达人数默认 = 预算 / 单人触达成本（用 Tab3 的当前预算与成本参数）
+    default_reach = int(budget // sim.unit_cost(params))
+    target_reach = st.number_input("Target reach (customers)", min_value=1,
+                                   max_value=5000, value=default_reach, step=50,
+                                   key="target_reach")
+    rec = sim.recommendation_table(params, target_reach)
+    st.caption(f"{len(rec):,} illustrative contacts. customer_id is a 6-digit "
+               "one-way hash — no real IDs leave this app.")
+
+    if verdict == "no-go":
+        st.markdown(
+            '<div style="background:#fef2f2;border-left:4px solid #dc2626;'
+            'padding:10px 14px;margin:8px 0;font-weight:700;color:#991b1b;">'
+            'NO-GO: expected profit negative under current assumptions. '
+            'The list below is illustrative only — do not act on it.</div>',
+            unsafe_allow_html=True)
+
+    rec_show = rec.assign(
+        **{"churn_prob": rec["churn_prob"].map(lambda x: f"{x:.3f}"),
+           "expected_value_gbp": rec["expected_value_gbp"].map(lambda x: f"{x:,.0f}")})
+    st.dataframe(rec_show, hide_index=True, width="stretch")
+    st.markdown(what_so_what(
+        f"{len(rec):,} customers listed by assumed uplift; top tier = "
+        f"{(rec['priority'] == 'A').sum():,}.",
+        "Rule-based actions only. High risk is not the same as persuadable."),
+        unsafe_allow_html=True)
+
+    csv_bytes = sim.recommendations_csv(rec)
+    st.download_button(
+        "Download CSV (portfolio)", data=csv_bytes,
+        file_name=f"portfolio_recommendations_{pd.Timestamp('today').date()}.csv",
+        mime="text/csv", key="download_rec")
 
 st.caption(
     "Self-initiated portfolio project. Public UCI data + synthetic intervention log. "

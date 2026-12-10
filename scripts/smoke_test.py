@@ -35,6 +35,11 @@ def _profit_line(at):
     return hits[0]
 
 
+def _has_nogo(at):
+    return any("NO-GO: expected profit negative" in (m.value or '')
+               for m in at.markdown)
+
+
 def main():
     at = AppTest.from_file(str(ROOT / "app" / "dashboard.py"), default_timeout=180)
     at.run()
@@ -70,9 +75,23 @@ def main():
     at.slider(key="cap").set_value(0.12).run()
     assert _verdict(at) == "go", "cap back to 0.12 should restore GO"
 
+    # --- Tab4: 表格行数 = 目标人数，CSV 按钮存在，cap 低时 NO-GO 横幅出现
+    assert any("Illustrative list" in (m.value or '') for m in at.markdown), \
+        "Tab4 disclaimer missing"
+    reach = at.number_input(key="target_reach").value
+    dfs = [d.value for d in at.dataframe if d.value is not None]
+    rec_df = dfs[-1]
+    assert len(rec_df) == reach, f"Tab4 rows {len(rec_df)} != target {reach}"
+    assert any("Download CSV" in (b.label or '') for b in at.get("download_button")), \
+        "CSV download button missing"
+    assert not _has_nogo(at), "cap=0.12 should not show NO-GO banner"
+    at.slider(key="cap").set_value(0.02).run()
+    assert _has_nogo(at), "cap=0.02 should show NO-GO banner in Tab4"
+    at.slider(key="cap").set_value(0.12).run()
+
     assert len(at.exception) == 0, [str(e.value) for e in at.exception]
     print(f"PASS: 0 exceptions, {len(at.tabs)} tabs, {len(at.subheader)} subheaders, "
-          f"3 sliders reactive, cap verdict flips GO/NO-GO")
+          f"3 sliders reactive, cap flips GO/NO-GO, Tab4 {reach} rows + CSV + NO-GO")
 
 
 if __name__ == "__main__":
