@@ -146,6 +146,8 @@ visit 结构更差：其 uplift 预测与 churn_prob 的 ρ=+0.608、与客单�
 
 ## 11. 多目标重测（同一 holdout、同一 T-learner 家族）
 
+> **对外表述请以 `uplift_appendix.md`（中英双语）为准**：本节是统计细节；「整体效应显著 + 异质性不可识别 + 外部方向相反」三句话结论与该附录一致。
+
 上一批 conversion Qini 0.092 的 CI 宽到没有信息量，可能是「检验没劲儿」而非「没有信号」。按预先写死的顺序重测三个目标，全部用 07 的 train/holdout 划分与同一组 GBC 超参；每个目标 1,000 次 bootstrap（种子 20261210）。
 
 | 目标 | 基准率 | 正事件数 | Qini | bootstrap 95% CI | CI 含 0 |

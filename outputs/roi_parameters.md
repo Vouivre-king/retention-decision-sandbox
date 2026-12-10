@@ -9,7 +9,7 @@
 | redemption_rate | 0.35 | share | ASSUMPTION / 口径约束 | ASSUMPTION: coupon redemption placeholder | 0.1 – 0.7 |
 | contact_cost | 2.5 | GBP | ASSUMPTION / 口径约束 | ASSUMPTION: email/CRM outreach cost | 0.5 – 8.0 |
 | gross_margin | 0.35 | share | ASSUMPTION / 口径约束 | ASSUMPTION: wholesale gross margin | 0.15 – 0.6 |
-| response_cap | 0.12 | prob | ASSUMPTION / 口径约束 | ASSUMPTION: max incremental save probability | 0.01 – 0.25 |
+| response_cap | 0.12 | prob | ASSUMPTION / 外部锚定 | Hillstrom 真实效应锚定区间 [0.005, 0.44]；0.12 为区间内演示点，见 `uplift_appendix.md` | 0.005 – 0.44 |
 | churn_window_days | 90 | days | ASSUMPTION / 口径约束 | D-003b label window; sensitivity only | 60 – 120 |
 | offer_intensity | 0.6 | 0-1 | ASSUMPTION / 口径约束 | ASSUMPTION: relative offer strength | 0.2 – 1.0 |
 | threshold_intensity | 0.3 | 0-1 | ASSUMPTION / 口径约束 | ASSUMPTION: threshold shape only | 0.1 – 0.6 |
