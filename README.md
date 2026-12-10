@@ -41,15 +41,50 @@ outputs/               # 英文 memo、deck、简历表述
 
 ## 快速开始
 
+### 解释器（重要）
+
+本项目的开发与验收解释器是 **Python 3.13**，本机可执行文件：
+
+```
+C:\Users\李承恭\.workbuddy\binaries\python\versions\3.13.12\python.exe
+```
+
+（目录名含 `3.13.12`，`python --version` 报告 3.13.14。）**以下命令都在这个解释器下执行。**
+Windows 上请用 `python -m pip`，不要用裸 `pip`：机器上另有 PATH 上的
+`D:\python\python.exe`（3.12.10），裸 pip 会把包装到另一个解释器，导致
+`No module named ...` 的假缺失。本机 clone 后先确认：
+
 ```bash
-pip install -r requirements.txt
+python --version                       # 3.13.x
+python -c "import sys; print(sys.executable)"
+```
+
+他人 clone 后可用任意 ≥3.10 的解释器，但必须全程用同一个，按 `requirements.txt` 的版本上界安装。
+
+```bash
+python -m pip install -r requirements.txt
 
 # 1. 回归测试：重新生成合成交易数据（非主数据源）
 python data/synthetic/generate_synthetic.py
 
 # 2. 运行 SQL 数据准备
 python notebooks/run_01_prep.py
+
+# 3. 看板冒烟测试（验收方式，见下）
+python scripts/smoke_test.py
+
+# 4. 手动打开看板
+python -m streamlit run app/dashboard.py
 ```
+
+`requirements.txt` 的 pandas 上界 `<3`：代码按 pandas 2.x 写，3.x 有破坏性变更；其余依赖同样加上界。
+
+### 验收方式：跑 smoke test，不是 curl
+
+`curl http://localhost:8512/_stcore/health` 返回 200 **只说明 Streamlit 的 HTML shell 起来了**，
+看板脚本要等 websocket 连接才真正执行——curl 200 是假阳性。真正的验收是
+`python scripts/smoke_test.py`：用 Streamlit 官方 `AppTest` 跑一遍 dashboard，
+断言 0 异常且关键子标题（`Monthly trend`、`Cohort retention heatmap`、`Decile lift (OOF)`）存在，退出码 0 才算通过。
 
 详见 `data/data_dictionary.md` 与 `requirements/RTM.md`。
 

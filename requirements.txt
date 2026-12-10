@@ -1,10 +1,12 @@
-pandas>=2.2
-numpy>=1.26
-duckdb>=1.0
-scikit-learn>=1.5
-xgboost>=2.0
-matplotlib>=3.8
-seaborn>=0.13
-streamlit>=1.35
-pyarrow>=16.0
-tabulate>=0.9
+# 代码按 pandas 2.x 编写；pandas 3.x 有破坏性变更（本项目不保证兼容）。
+# 每个主依赖都加上界，避免 pip 装到未来的不兼容大版本。
+pandas>=2.2,<3
+numpy>=1.26,<3
+duckdb>=1.0,<3
+scikit-learn>=1.5,<2
+xgboost>=2.0,<4
+matplotlib>=3.8,<4
+seaborn>=0.13,<1
+streamlit>=1.35,<2
+pyarrow>=16.0,<30
+tabulate>=0.9,<1

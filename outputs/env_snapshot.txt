@@ -1,0 +1,35 @@
+# 环境快照 — Retention Decision Sandbox
+# 采集时间: 2026-12-10 20:53 (GMT+8)
+# 采集命令: python -m pip freeze | grep -iE '^(pandas|numpy|duckdb|scikit-learn|xgboost|matplotlib|seaborn|streamlit|pyarrow|tabulate|scipy|pyreadr|openpyxl|pytz|altair)='
+# 用途: 记录「实际跑通看板 smoke test」的解释器与依赖版本，供他人复现。
+# 注意: 本快照是在执行 `python -m pip install -r requirements.txt` 之后采集的。
+
+[Interpreter]
+Python 3.13.14
+Executable: C:\Users\李承恭\.workbuddy\binaries\python\versions\3.13.12\python.exe
+（目录名含 3.13.12 是安装目录，python --version 报告 3.13.14）
+
+[Direct dependencies — 与 requirements.txt 一一对应]
+altair==6.4.0            # streamlit 传递依赖
+duckdb==2.0.1
+matplotlib==3.11.2
+numpy==2.5.5
+openpyxl==3.1.5          # Excel 读取（历史数据准备）
+pandas==2.3.3            # 由 3.1.2 按 <3 上界降级而来，smoke test 已重验
+pyarrow==26.0.1
+pyreadr==0.5.9           # .rda 镜像读取
+scikit-learn==1.10.0
+seaborn==0.13.2          # 02_eda.py 仍用；看板本身已去依赖
+streamlit==1.68.0
+tabulate==0.10.0
+xgboost==3.4.1
+
+[Transitive / 相关]
+pytz==2026.6
+scipy==1.18.1
+
+[验证结果]
+- python -m pip install --dry-run -r requirements.txt : 解析通过（仅提示 pandas 3.1.2→2.3.3）
+- python -m pip install -r requirements.txt           : 成功，pandas 降级到 2.3.3
+- python scripts/smoke_test.py                       : PASS，0 exceptions，关键子标题都在
+- 降级后 KPI/AUC 关键数字无漂移，与 PROJECT_STATE.md 第 3 节一致

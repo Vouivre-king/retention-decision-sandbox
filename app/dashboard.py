@@ -13,9 +13,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import seaborn as sns
 import streamlit as st
-from matplotlib.colors import BoundaryNorm, ListedColormap
+from matplotlib.colors import BoundaryNorm
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app"))
@@ -24,7 +23,14 @@ import data_loader as dl  # noqa: E402
 from theme import COLORS, kpi_card, what_so_what  # noqa: E402
 
 st.set_page_config(page_title="Retention Decision Sandbox", layout="wide")
-sns.set_theme(style="whitegrid", font_scale=0.85)
+# 用 matplotlib 自身参数替代 seaborn.set_theme，避免看板强依赖 seaborn
+plt.rcParams.update({
+    "axes.grid": True,
+    "grid.alpha": 0.3,
+    "font.size": 10,
+    "axes.titlesize": 11,
+    "axes.labelsize": 10,
+})
 
 # 缺文件时 stop，避免 traceback
 dl.check_files()
@@ -84,15 +90,24 @@ with tab1:
 
     retention = dl.cohort_retention()
     st.subheader("Cohort retention heatmap")
+    # 用 matplotlib imshow + annotate 替代 sns.heatmap，看板不强依赖 seaborn
     bounds = [0, 10, 20, 30, 40, 50, 70, 101]
-    cmap = ListedColormap(sns.color_palette("Blues", len(bounds) - 1))
+    cmap = plt.get_cmap("Blues", len(bounds) - 1)
     norm = BoundaryNorm(bounds, cmap.N)
     fig, ax = plt.subplots(figsize=(12, 5))
-    sns.heatmap(retention, cmap=cmap, norm=norm, annot=True, fmt=".0f",
-                linewidths=0.5, cbar_kws={"label": "Retention %"}, ax=ax)
+    mat = np.ma.masked_invalid(retention.to_numpy(dtype=float))
+    ax.imshow(mat, cmap=cmap, norm=norm, aspect="auto")
+    ax.set_xticks(range(retention.shape[1]), [str(c) for c in retention.columns])
+    ax.set_yticks(range(retention.shape[0]), [d.strftime("%Y-%m") for d in retention.index])
+    for i in range(retention.shape[0]):
+        for j in range(retention.shape[1]):
+            v = retention.iloc[i, j]
+            if pd.notna(v):
+                ax.text(j, i, f"{v:.0f}", ha="center", va="center", fontsize=7,
+                        color="white" if v >= 50 else "black")
+    fig.colorbar(plt.cm.ScalarMappable(cmap=cmap, norm=norm), ax=ax, label="Retention %")
     ax.set_xlabel("Months since first purchase")
     ax.set_ylabel("Cohort month")
-    ax.set_yticklabels([d.strftime("%Y-%m") for d in retention.index])
     fig.tight_layout()
     st.pyplot(fig)
     st.markdown(what_so_what(
