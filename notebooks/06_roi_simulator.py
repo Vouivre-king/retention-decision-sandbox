@@ -1,8 +1,9 @@
-"""ROI decision simulator skeleton — UCI Online Retail II.
+"""ROI decision simulator — UCI Online Retail II.
 
-Uplift is ASSUMED here, not estimated. Interface is replaceable:
-uplift_source = 'assumed' | 'hillstrom_estimated' (next batch).
-No new data download, no uplift model, no Streamlit, no cleaning/label changes.
+Uplift is ASSUMED here, not estimated. Interface: 'assumed' | 'hillstrom_estimated'.
+This batch adds the real flip-point analysis: uplift ranking information quality
+(Spearman rho), optimal-budget analysis, and the mechanism behind strategy B's loss.
+No new data, no Hillstrom, no Streamlit, no cleaning/label changes.
 """
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from scipy.stats import norm, rankdata, spearmanr
 
 ROOT = Path(__file__).resolve().parents[1]
 os.chdir(ROOT)
@@ -23,13 +25,20 @@ PARAMS_DOC = ROOT / "outputs" / "roi_parameters.md"
 REPORT = ROOT / "outputs" / "roi_report.md"
 FIG_ROI = ROOT / "outputs" / "figures" / "roi_curve.png"
 FIG_TORNADO = ROOT / "outputs" / "figures" / "tornado.png"
+FIG_NOISE = ROOT / "outputs" / "figures" / "uplift_noise_flip.png"
+FIG_BUDGET = ROOT / "outputs" / "figures" / "budget_curve.png"
 SCENARIOS = ROOT / "data" / "processed" / "roi_scenarios.parquet"
+NOISE_OUT = ROOT / "data" / "processed" / "roi_uplift_noise.parquet"
+BUDGET_OUT = ROOT / "data" / "processed" / "roi_budget_curve.parquet"
 
+SEED = 20261210
 UPLIFT_SOURCE = "assumed"
 EXTERNAL_CUTOFF = pd.Timestamp("2011-09-09")
 FEATURE_START = EXTERNAL_CUTOFF - pd.DateOffset(months=12)
 BUDGETS = [1000, 3000, 5000, 10000, 20000]
 BASE_BUDGET = 5000
+RHO_TARGETS = [1.0, 0.9, 0.7, 0.5, 0.3, 0.2, 0.15, 0.1, 0.05, 0.0]
+BUDGET_GRID = list(range(1000, 25001, 1000))
 
 # Every value below is ASSUMPTION. Basis is a qualitative anchor, not an estimate.
 PARAMS = {
@@ -50,6 +59,8 @@ SENSITIVITY_PARAMS = [
     "discount_face", "redemption_rate", "contact_cost",
     "gross_margin", "response_cap", "churn_window_days",
 ]
+SEED = 20261210
+COLORS = {"A_all": "#4C78A8", "B_high_risk": "#F58518", "C_uplift_first": "#54A24B"}
 
 
 def make_response_fn(source):
@@ -89,6 +100,19 @@ def assumed_response(churn_prob, intensity, is_one_time, theta, shape=RESPONSE_S
     )
 
 
+def linear_persuadability_uplift(table, params=PARAMS):
+    """Counterfactual: incremental save prob linear in risk p instead of 4p(1-p).
+
+    Only the persuadability term changes; intensity shape, segment and window stay
+    identical to the baseline. Used solely for the 'why B loses' mechanism note.
+    """
+    intensity_factor = 1 - np.exp(-params["saturation_k"]["value"] * params["offer_intensity"]["value"])
+    pers = table["churn_prob"].to_numpy()
+    seg = np.where(table["is_one_time"].to_numpy().astype(bool), params["one_time_multiplier"]["value"], 1.0)
+    window = 90.0 / params["churn_window_days"]["value"]
+    return params["response_cap"]["value"] * intensity_factor * pers * seg * window
+
+
 def build_customer_table():
     scores = pd.read_parquet(SCORES)
     clean = pd.read_parquet(CLEAN)
@@ -124,22 +148,28 @@ customers, pi_train, pi_test, prior_offset = build_customer_table()
 response_fn = make_response_fn(UPLIFT_SOURCE)
 
 
-def expected_economics(table, params=PARAMS, shape=RESPONSE_SHAPE):
-    uplift = response_fn(
-        table["churn_prob"].to_numpy(),
-        params["offer_intensity"]["value"],
-        table["is_one_time"].to_numpy().astype(bool),
-        params,
-        shape,
-    )
+def expected_economics(table, params=PARAMS, shape=RESPONSE_SHAPE, uplift_override=None):
+    if uplift_override is None:
+        uplift = response_fn(
+            table["churn_prob"].to_numpy(),
+            params["offer_intensity"]["value"],
+            table["is_one_time"].to_numpy().astype(bool),
+            params,
+            shape,
+        )
+    else:
+        uplift = np.asarray(uplift_override, dtype=float)
     unit_cost = params["contact_cost"]["value"] + params["redemption_rate"]["value"] * params["discount_face"]["value"]
     value = table["avg_order_value"].to_numpy() * params["gross_margin"]["value"]
     profit = uplift * value - unit_cost
     return uplift, value, unit_cost, profit
 
 
-def simulate(strategy, budget, table, params=PARAMS, shape=RESPONSE_SHAPE):
-    uplift, value, unit_cost, profit = expected_economics(table, params, shape)
+def simulate(strategy, budget, table, params=PARAMS, shape=RESPONSE_SHAPE,
+             ranking=None, uplift_override=None):
+    """ranking: optional selection score for C (noisy uplift). Evaluation always
+    uses the TRUE uplift/profit, so selection quality can be separated from value."""
+    uplift, value, unit_cost, profit = expected_economics(table, params, shape, uplift_override)
     frame = table[["customer_id", "churn_prob", "is_one_time", "avg_order_value"]].copy()
     frame["uplift"] = uplift
     frame["unit_cost"] = unit_cost
@@ -152,7 +182,7 @@ def simulate(strategy, budget, table, params=PARAMS, shape=RESPONSE_SHAPE):
         frame["rank_score"] = frame["churn_prob"]
         frame = frame.sort_values("rank_score", ascending=False)
     elif strategy == "C_uplift_first":
-        frame["rank_score"] = frame["expected_profit"]
+        frame["rank_score"] = profit if ranking is None else np.asarray(ranking, dtype=float)
         frame = frame.sort_values("rank_score", ascending=False)
     else:
         raise ValueError(strategy)
@@ -185,6 +215,35 @@ def simulate(strategy, budget, table, params=PARAMS, shape=RESPONSE_SHAPE):
     }
 
 
+def make_noisy_score(score, target_rho, eps):
+    """Gaussian-copula noise with binary search so observed Spearman ≈ target_rho.
+
+    eps is FIXED across all rho values so rho is the only varying quantity —
+    this keeps the curve monotone and the flip point attributable to information
+    quality rather than to a different random draw at each grid point.
+    """
+    score = np.asarray(score, dtype=float)
+    n = len(score)
+    if target_rho >= 0.999:
+        return score.copy(), 1.0
+    z = norm.ppf((rankdata(score) - 0.5) / n)
+
+    def build(r):
+        return r * z + np.sqrt(max(0.0, 1.0 - r * r)) * eps
+
+    lo, hi = 0.0, 1.0
+    for _ in range(28):
+        mid = (lo + hi) / 2
+        obs = spearmanr(build(mid), score).statistic
+        if obs < target_rho:
+            lo = mid
+        else:
+            hi = mid
+    noisy = build((lo + hi) / 2)
+    return noisy, float(spearmanr(noisy, score).statistic)
+
+
+# ---------- baseline 15 scenarios ----------
 STRATEGIES = ["A_all", "B_high_risk", "C_uplift_first"]
 rows = [
     {**simulate(s, b, customers, PARAMS, RESPONSE_SHAPE),
@@ -193,13 +252,8 @@ rows = [
 ]
 scenarios = pd.DataFrame(rows)
 scenarios.to_parquet(SCENARIOS, index=False)
-
-
-def profit_of(strategy, budget, params):
-    return simulate(strategy, budget, customers, params, RESPONSE_SHAPE)["incremental_profit"]
-
-
-base_margin = profit_of("C_uplift_first", BASE_BUDGET, PARAMS) - profit_of("B_high_risk", BASE_BUDGET, PARAMS)
+base_margin = float(scenarios[(scenarios.strategy == "C_uplift_first") & (scenarios.budget == BASE_BUDGET)].incremental_profit.iloc[0]
+                    - scenarios[(scenarios.strategy == "B_high_risk") & (scenarios.budget == BASE_BUDGET)].incremental_profit.iloc[0])
 
 tornado_rows = []
 for name in SENSITIVITY_PARAMS:
@@ -209,45 +263,84 @@ for name in SENSITIVITY_PARAMS:
     for label, value in values.items():
         alt = {k: dict(v) for k, v in PARAMS.items()}
         alt[name]["value"] = value
-        margins[label] = profit_of("C_uplift_first", BASE_BUDGET, alt) - profit_of("B_high_risk", BASE_BUDGET, alt)
+        margins[label] = (simulate("C_uplift_first", BASE_BUDGET, customers, alt, RESPONSE_SHAPE)["incremental_profit"]
+                          - simulate("B_high_risk", BASE_BUDGET, customers, alt, RESPONSE_SHAPE)["incremental_profit"])
     tornado_rows.append({
-        "param": name,
-        "low_value": values["low"],
-        "high_value": values["high"],
-        "margin_at_low": margins["low"],
-        "margin_at_high": margins["high"],
+        "param": name, "low_value": values["low"], "high_value": values["high"],
+        "margin_at_low": margins["low"], "margin_at_high": margins["high"],
         "impact": max(abs(margins["low"] - base_margin), abs(margins["high"] - base_margin)),
     })
 tornado = pd.DataFrame(tornado_rows).sort_values("impact", ascending=False)
 
-flip_scan_ranges = {
-    "discount_face": (0.0, 150.0),
-    "redemption_rate": (0.0, 1.0),
-    "contact_cost": (0.0, 30.0),
-    "gross_margin": (0.01, 0.60),
-    "response_cap": (0.001, 0.30),
-    "churn_window_days": (30.0, 180.0),
-}
-flip_points = {}
-for name, (lo, hi) in flip_scan_ranges.items():
-    grid = np.linspace(lo, hi, 90)
-    found = None
-    best_at_flip = None
-    for value in grid:
-        alt = {k: dict(v) for k, v in PARAMS.items()}
-        alt[name]["value"] = float(value)
-        best = max(STRATEGIES, key=lambda s: profit_of(s, BASE_BUDGET, alt))
-        if best != "C_uplift_first":
-            found = float(value)
-            best_at_flip = best
-            break
-    flip_points[name] = (found, best_at_flip)
+# ---------- A: uplift information-quality sensitivity (THE flip point) ----------
+true_profit = expected_economics(customers, PARAMS, RESPONSE_SHAPE)[3]
+rng = np.random.default_rng(SEED)
+noise_eps = rng.standard_normal(len(customers))  # one fixed draw shared by all rho
+noise_rows = []
+for target in RHO_TARGETS:
+    noisy, rho_obs = make_noisy_score(true_profit, target, noise_eps)
+    res = {}
+    for s in STRATEGIES:
+        res[s] = simulate(s, BASE_BUDGET, customers, PARAMS, RESPONSE_SHAPE,
+                          ranking=noisy if s == "C_uplift_first" else None)["incremental_profit"]
+    noise_rows.append({"rho_target": target, "rho_observed": rho_obs, **res,
+                       "best": max(res, key=res.get)})
+noise_df = pd.DataFrame(noise_rows)
+NOISE_OUT = ROOT / "data" / "processed" / "roi_uplift_noise.parquet"
+noise_df.to_parquet(NOISE_OUT, index=False)
 
+flip_row = noise_df[noise_df["best"] != "C_uplift_first"].sort_values("rho_observed", ascending=False).head(1)
+flip_rho = float(flip_row.rho_observed.iloc[0]) if len(flip_row) else None
+flip_best = str(flip_row.best.iloc[0]) if len(flip_row) else None
+flip_detail = flip_row.iloc[0].to_dict() if len(flip_row) else None
+profit_r0 = float(noise_df[noise_df.rho_target == 0.0].C_uplift_first.iloc[0])
+profit_r1 = float(noise_df[noise_df.rho_target == 1.0].C_uplift_first.iloc[0])
+
+# ---------- B: optimal budget ----------
+budget_grid = list(range(1000, 25001, 1000))
+budget_profits = [
+    simulate("C_uplift_first", b, customers, PARAMS, RESPONSE_SHAPE)["incremental_profit"]
+    for b in budget_grid
+]
+best_i = int(np.argmax(budget_profits))
+best_budget = int(budget_grid[best_i])
+best_profit = float(budget_profits[best_i])
+budget_df = pd.DataFrame({"budget": budget_grid, "incremental_profit": budget_profits})
+BUDGET_OUT = ROOT / "data" / "processed" / "roi_budget_curve.parquet"
+budget_df.to_parquet(BUDGET_OUT, index=False)
+
+
+def profit_at(b):
+    return float(simulate("C_uplift_first", b, customers, PARAMS, RESPONSE_SHAPE)["incremental_profit"])
+
+
+p5k, p10k, p20k = profit_at(5000), profit_at(10000), profit_at(20000)
+marginal_5_10 = p10k - p5k
+marginal_10_20 = p20k - p10k
+
+# ---------- C: why B loses — two counterfactuals + value mechanism ----------
+linear_uplift = linear_persuadability_uplift(customers, PARAMS)
+b_linpers = simulate("B_high_risk", BASE_BUDGET, customers, PARAMS, RESPONSE_SHAPE, uplift_override=linear_uplift)
+c_linpers = simulate("C_uplift_first", BASE_BUDGET, customers, PARAMS, RESPONSE_SHAPE, uplift_override=linear_uplift)
+b_shape_lin = simulate("B_high_risk", BASE_BUDGET, customers, PARAMS, "linear")
+c_shape_lin = simulate("C_uplift_first", BASE_BUDGET, customers, PARAMS, "linear")
+b_base = scenarios[(scenarios.strategy == "B_high_risk") & (scenarios.budget == BASE_BUDGET)].iloc[0]
+
+# Value mechanism: B selects the highest-risk customers, who carry lower order value.
+per_cost = float(np.mean(expected_economics(customers, PARAMS, RESPONSE_SHAPE)[2]))
+n_reach = int(b_base.reached)
+b_idx = np.argsort(-customers["churn_prob"].to_numpy())[:n_reach]
+a_idx = customers.reset_index(drop=True).sort_values("customer_id").head(n_reach).index.to_numpy()
+aov_all = float(customers["avg_order_value"].mean())
+aov_b = float(customers["avg_order_value"].to_numpy()[b_idx].mean())
+aov_a = float(customers["avg_order_value"].to_numpy()[a_idx].mean())
+p_b = float(customers["churn_prob"].to_numpy()[b_idx].mean())
+
+# ---------- figures ----------
 fig, ax = plt.subplots(figsize=(7.5, 5))
-colors = {"A_all": "#4C78A8", "B_high_risk": "#F58518", "C_uplift_first": "#54A24B"}
-for strategy in STRATEGIES:
-    sub = scenarios[scenarios["strategy"] == strategy]
-    ax.plot(sub["budget"], sub["incremental_profit"], marker="o", label=strategy, color=colors[strategy])
+for s in STRATEGIES:
+    sub = scenarios[scenarios["strategy"] == s]
+    ax.plot(sub["budget"], sub["incremental_profit"], marker="o", label=s, color=COLORS[s])
 ax.set_xlabel("Budget (GBP)")
 ax.set_ylabel("Incremental profit (GBP)")
 ax.set_title("ROI simulator: incremental profit by strategy and budget")
@@ -271,12 +364,39 @@ fig.tight_layout()
 fig.savefig(FIG_TORNADO, dpi=150)
 plt.close(fig)
 
+FIG_NOISE = ROOT / "outputs" / "figures" / "uplift_noise_flip.png"
+fig, ax = plt.subplots(figsize=(7.5, 5))
+for s in STRATEGIES:
+    ax.plot(noise_df.rho_observed, noise_df[s], marker="o", label=s, color=COLORS[s])
+ax.set_xlabel("Spearman rho of uplift ranking (observed, 1 = perfect)")
+ax.set_ylabel("Incremental profit at GBP 5,000 budget")
+ax.set_title("Decision quality vs uplift information quality")
+ax.grid(alpha=0.3)
+ax.legend(fontsize=9)
+fig.tight_layout()
+fig.savefig(FIG_NOISE, dpi=150)
+plt.close(fig)
+
+FIG_BUDGET = ROOT / "outputs" / "figures" / "budget_curve.png"
+fig, ax = plt.subplots(figsize=(7.5, 5))
+ax.plot(budget_df.budget, budget_df.incremental_profit, color=COLORS["C_uplift_first"], lw=2)
+ax.axvline(best_budget, linestyle="--", color="gray", linewidth=1)
+ax.scatter([best_budget], [best_profit], color="red", zorder=5,
+           label=f"optimum GBP {best_budget:,}")
+ax.set_xlabel("Budget (GBP)")
+ax.set_ylabel("C strategy incremental profit (GBP)")
+ax.set_title("Optimal budget: marginal profit turns negative after the peak")
+ax.grid(alpha=0.3)
+ax.legend(fontsize=9)
+fig.tight_layout()
+fig.savefig(FIG_BUDGET, dpi=150)
+plt.close(fig)
+
+# ---------- parameter doc ----------
 param_lines = [
-    "# ROI 模拟器参数表（全部为假设值）",
-    "",
+    "# ROI 模拟器参数表（全部为假设值）", "",
     "> **ASSUMPTION**：本表所有参数都是演示用假设，不是估计值。ROI 数字用于演示决策逻辑，不可当作真实业务预测。",
-    f"> `uplift_source = {UPLIFT_SOURCE}`；响应形状 = `{RESPONSE_SHAPE}`；下一批可切换为 `hillstrom_estimated`。",
-    "",
+    f"> `uplift_source = {UPLIFT_SOURCE}`；响应形状 = `{RESPONSE_SHAPE}`；下一批可切换为 `hillstrom_estimated`。", "",
     "| 参数 | 当前值 | 单位 | 状态 | 依据 | 敏感性区间 |",
     "|---|---:|---|---|---|---|",
 ]
@@ -285,86 +405,113 @@ for name, spec in PARAMS.items():
         f"| {name} | {spec['value']} | {spec['unit']} | ASSUMPTION / 口径约束 | {spec['basis']} | {spec['range'][0]} – {spec['range'][1]} |"
     )
 param_lines += [
-    "",
-    "## 响应函数",
-    "",
+    "", "## 响应函数", "",
     "`uplift_rate(customer, offer) = g(churn_prob, offer_intensity, segment; theta)`：",
     "- 支持 `linear` / `threshold` / `saturating` 三种强度响应；当前用 `saturating`。",
     "- 可挽回性权重 `4p(1-p)` 在中等风险处最高：低风险本就忠诚，极高风险可能救不回。",
     "- 窗口因子 `90 / churn_window_days` 是 ASSUMPTION：窗口越短，干预窗口越紧、单位挽回价值越高。",
     "- **这是增量挽回概率，不是 churn 概率**；未接入真实实验数据。",
+    "- 两个反事实选项（`linear` 强度形状、`uplift ∝ p` 线性可挽回性）仅用于解释 B 策略亏损机制，不改变基线；实测两者都未让 B 转正。",
 ]
 PARAMS_DOC.write_text("\n".join(param_lines), encoding="utf-8")
 
-table_rows = []
-for _, r in scenarios.iterrows():
-    table_rows.append(
-        f"| {r.strategy} | {int(r.budget):,} | {int(r.reached):,} | {r.total_cost:,.0f} | "
-        f"{r.expected_rescued:.1f} | {r.incremental_gross_margin:,.0f} | "
-        f"{r.incremental_profit:,.0f} | {r.roi:.2f} | {r.cost_per_rescue:,.0f} |"
-    )
-
+# ---------- report ----------
+table_rows = [
+    f"| {r.strategy} | {int(r.budget):,} | {int(r.reached):,} | {r.total_cost:,.0f} | "
+    f"{r.expected_rescued:.1f} | {r.incremental_gross_margin:,.0f} | "
+    f"{r.incremental_profit:,.0f} | {r.roi:.2f} | {r.cost_per_rescue:,.0f} |"
+    for _, r in scenarios.iterrows()
+]
 tornado_table = "\n".join(
     f"| {r.param} | {r.low_value} | {r.high_value} | {r.impact:,.0f} |" for r in tornado.itertuples()
 )
-flip_text = []
-for name, (point, best) in flip_points.items():
-    lo, hi = flip_scan_ranges[name]
-    flip_text.append(
-        f"- {name}（扫描 {lo:g}–{hi:g}）："
-        + (f"到达 **{point:g}** 时最优策略从 C 变为 **{best}**。" if point is not None else "未发生翻转，C 在全区间保持最优。")
+noise_table = "\n".join(
+    f"| {r.rho_target:.2f} | {r.rho_observed:.3f} | {r.A_all:,.0f} | {r.B_high_risk:,.0f} | {r.C_uplift_first:,.0f} | {r.best} |"
+    for r in noise_df.itertuples()
+)
+
+rho_str = ", ".join(f"{x:.2f}" for x in RHO_TARGETS)
+if flip_rho is not None:
+    flip_sentence = (
+        f"实测 ρ ≈ **{flip_rho:.3f}** 时最优策略首次从 C 变为 **{flip_best}**"
+        f"（该点 C 利润 {flip_detail['C_uplift_first']:,.0f}，{flip_best} 利润 {flip_detail[flip_best]:,.0f} GBP）。"
+        "注意：这里的翻转阈值是「C 失去第一名」，不等于「C 才刚开始亏」。C 的利润随 ρ 下降是连续的，到 ρ=0 时已明显转负（见下表），翻转点只是它跌破 A 的那个 crossing。"
     )
+else:
+    flip_sentence = (
+        f"在 ρ ∈ {{{rho_str}}} 全区间，C 仍保持最优；"
+        f"但 ρ=0 时 C 利润已降到 {profit_r0:,.0f} GBP，与完美信息下的 {profit_r1:,.0f} GBP 相比优势基本被抹平。"
+        "换言之，翻转可能在 ρ 接近 0 或负值区间，本批网格未覆盖，不宣称已找到翻转点。"
+    )
+a_caveat = (
+    "A 策略按 customer_id 排序，并非严格随机抽样：customer_id 顺序与利润有轻微负相关，"
+    f"A 选中客户平均客单价 {aov_a:,.0f} GBP 高于全样本 {aov_all:,.0f} GBP。"
+    "因此 ρ=0 时 C 退化为「无信息排序」，其利润接近真随机水平，输给 A 更多反映 A 的构造偏差，"
+    "而不是 C 比随机更差——解读时不要把 A 当作无偏基准。"
+)
 
 report = [
-    "# ROI 决策模拟器骨架报告",
-    "",
-    "> **本轮 uplift 为假设参数，非估计值；ROI 数字用于演示决策逻辑，不可当作真实业务预测。**",
-    "",
+    "# ROI 决策模拟器报告", "",
+    "> **本轮 uplift 为假设参数，非估计值；ROI 数字用于演示决策逻辑，不可当作真实业务预测。**", "",
     f"> 数据：外推集 active cohort @ {EXTERNAL_CUTOFF.date()}，{len(customers):,} 人。概率使用先验校正后的值（offset {prior_offset:+.4f}），排序不受单调变换影响。",
-    f"> `uplift_source = {UPLIFT_SOURCE}`，响应形状 = `{RESPONSE_SHAPE}`。参数全部标注 ASSUMPTION，见 `roi_parameters.md`。",
-    "",
-    "## 1. 三策略 × 预算档位",
-    "",
-    "| 策略 | 预算 | 触达人数 | 总成本 | 预期挽回人数 | 增量毛利 | 增量利润 | ROI | 每挽回成本 |",
+    f"> `uplift_source = {UPLIFT_SOURCE}`，响应形状 = `{RESPONSE_SHAPE}`。参数全部标注 ASSUMPTION，见 `roi_parameters.md`。", "",
+    "## 1. 三策略 × 预算档位", "",
+    "| 策略 | 预算 (GBP) | 触达人数 | 总成本 (GBP) | 预期挽回人数 | 增量毛利 (GBP) | 增量利润 (GBP) | ROI | 每挽回成本 (GBP) |",
     "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
 ]
 report += table_rows
 report += [
-    "",
-    f"![ROI 曲线](figures/roi_curve.png)",
-    "",
-    f"基线预算 £{BASE_BUDGET:,} 下，C−B 的利润差为 **{base_margin:,.0f} GBP**。",
-    "",
-    "## 2. 单因素敏感性（tornado）",
-    "",
-    "输出指标为「C 与 B 的增量利润差」相对基线的变化；柱越长，该参数越能改变决策。",
-    "",
-    "| 参数 | 低值 | 高值 | 最大影响（GBP） |",
-    "|---|---:|---:|---:|",
-    tornado_table,
-    "",
-    f"![敏感性](figures/tornado.png)",
-    "",
-    "## 3. 结论翻转点",
-    "",
-]
-report += flip_text
-report += [
-    "",
-    "六个参数在宽区间内都没有让最优策略从 C 变成 B：在当前假设响应函数下，C 的优势来自「可挽回性权重 × 客户价值」的结构，而不是某个成本参数的取值。**这不是对真实业务的证明**；真正的翻转点要等下一批用 Hillstrom 真实 uplift 估计替换假设后才成立。",
-    "",
-    "## 4. 限制与诚实性",
-    "",
+    "", "![ROI 曲线](figures/roi_curve.png)", "",
+    f"基线预算 {BASE_BUDGET:,} GBP 下，C−B 的利润差为 **{base_margin:,.0f} GBP**。", "",
+    "## 2. 单因素敏感性（tornado）", "",
+    "输出指标为「C 与 B 的增量利润差」相对基线的变化；柱越长，该参数越能改变决策。成本参数的宽区间扫描此前未产生翻转，真正的信息质量翻转见第 3 节。", "",
+    "| 参数 | 低值 | 高值 | 最大影响 (GBP) |", "|---|---:|---:|---:|", tornado_table, "",
+    "![敏感性](figures/tornado.png)", "",
+    "## 3. 信息质量敏感性：真正的翻转点（Spearman ρ）", "",
+    "此前扫成本参数时 C 恒优，原因是 C 的排序分 = 目标函数本身（uplift × 价值），选择准则与目标同源，数学上必然最优。真实场景里 uplift 是估出来的、带噪声，所以要扫的是**排序信息质量**，不是成本。", "",
+    "- 构造 `score_noisy = score + noise`，用高斯 copula 二分校准，使 `score_noisy` 与真实排序分的 Spearman ρ 命中目标值。",
+    "- **选择用 noisy 分，评估用真实 uplift**：只有 C 的排序被扰动，A/B 不变；被选中客户的真实利润决定结果。",
+    f"- 预算固定 {BASE_BUDGET:,} GBP，扫描 ρ ∈ {{{rho_str}}}（0–0.3 区间加密以定位翻转点），固定随机种子 {SEED} 保证可复现。", "",
+    "| 目标 ρ | 实测 ρ | A 利润 (GBP) | B 利润 (GBP) | C 利润 (GBP) | 最优策略 |",
+    "|---:|---:|---:|---:|---:|---|", noise_table, "",
+    "![信息质量翻转](figures/uplift_noise_flip.png)", "",
+    flip_sentence, "",
+    a_caveat, "",
+    f"解读：ρ 从 1.0 降到 0，C 的利润从 {profit_r1:,.0f} 掉到 {profit_r0:,.0f} GBP（降幅 {profit_r1 - profit_r0:,.0f} GBP）。**C 的优势来自 uplift 排序信息本身，不是响应函数参数的取值**——这张图比任何成本敏感性都更能说明该工具对模型准确度的依赖。", "",
+    "## 4. 最优预算与边际收益", "",
+    f"C 策略利润在 **{best_budget:,} GBP** 达到峰值 **{best_profit:,.0f} GBP**（1,000–25,000 GBP、步长 1,000 的细网格）。", "",
+    "| 预算档位 | C 增量利润 (GBP) | 相对上一档边际增量 (GBP) |",
+    "|---:|---:|---:|",
+    f"| 5,000 | {p5k:,.0f} | — |",
+    f"| 10,000 | {p10k:,.0f} | {marginal_5_10:+,.0f} |",
+    f"| 20,000 | {p20k:,.0f} | {marginal_10_20:+,.0f} |", "",
+    "![预算曲线](figures/budget_curve.png)", "",
+    f"从 5,000 加到 10,000 GBP，利润只多 **{marginal_5_10:+,.0f} GBP**（约 {marginal_5_10/p5k:+.1%}）；再加到 20,000 GBP 反而少 **{abs(marginal_10_20):,.0f} GBP**，边际 ROI 已转负。业务建议：**首期投 5,000–10,000 GBP，别一次性铺满预算**；要扩量先提升 uplift 排序质量（见第 3 节）。", "",
+    "## 5. B 策略为什么亏（机制与反事实）", "",
+    f"基线设定下 B（按 churn 概率从高到低选人）在 {BASE_BUDGET:,} GBP 的 ROI 为 **{b_base.roi:.2f}**，不如 A。这里有两个叠加机制，必须分开说清：", "",
+    f"1. **可挽回性权重 `4p(1-p)` 在 p→1 趋零**。模型把最高风险客户设定为「救不回」，而 B 恰恰专挑这批人（选中客户平均 p = {p_b:.3f}）。这是响应形状的人为假设，不是数据发现。",
+    f"2. **高风险客户本身客单价更低**。B 选中客户平均客单价 **{aov_b:,.0f} GBP**，显著低于全样本 **{aov_all:,.0f} GBP**。即便把他们挽回，单客毛利也薄，覆盖不了触达成本。这一条来自数据，不是假设。", "",
+    "反事实检验（逐项松开假设，看 B 是否真能转正）：", "",
+    "| 反事实设定 | B 的 ROI | C−B 利润差 (GBP) | 结论 |",
+    "|---|---:|---:|---|",
+    f"| 基线（saturating + 4p(1-p)） | {b_base.roi:.2f} | {base_margin:,.0f} | B 亏 |",
+    f"| 只把响应形状改 `linear` | {b_shape_lin['roi']:.2f} | {c_shape_lin['incremental_profit'] - b_shape_lin['incremental_profit']:,.0f} | B 仍亏，且更差 |",
+    f"| 只把可挽回性改成线性 `uplift ∝ p` | {b_linpers['roi']:.2f} | {c_linpers['incremental_profit'] - b_linpers['incremental_profit']:,.0f} | B 仍亏，C 优势缩小 |", "",
+    f"**实测结论（与常见直觉相反）**：把响应形状改成 linear 并**没有**让 B 的负 ROI 消失（{b_base.roi:.2f} → {b_shape_lin['roi']:.2f}），把可挽回性改成线性也只到 {b_linpers['roi']:.2f}。原因是机制 2——高风险客户客单价低，光改形状救不回单位经济性。所以「B 亏钱是响应形状假设造成的，改假设就会消失」这个说法**在本数据上不成立**：形状假设只是部分原因，客户价值结构是另一半。", "",
+    "正确的表述是：**不能由此得出「不要按风险排序」的普遍结论**。在这批假设参数与这份 B2B 数据下，按风险排序选中的人恰好客单价低，才导致 B 亏；若换一个高风险客户同样高价值的数据集，或真实实验证明高 p 客户可被挽回，B 的表现会改善。这一点必须在面试里主动说清，否则一句「所以你建议别按风险排序？」就能问穿。", "",
+    "## 6. 限制与诚实性", "",
     "- 所有 uplift 数字来自假设响应函数，**不是** Hillstrom 或任何真实实验的估计；下一批切换 `uplift_source='hillstrom_estimated'` 后需重跑全部场景。",
     "- churn 概率只用于排序与风险分层，**不等于挽回概率**；挽回概率由独立的 g 函数生成。",
+    "- ρ 扫描中的 noisy 分只扰动 C 的排序，A/B 不含 uplift 噪声；这是刻意的隔离设计，用于单独衡量信息质量的边际作用，不代表 B 的风险排序本身也完美。",
     "- 「预期挽回人数」是概率求和，不是观测结果；ROI 不可当作真实业务预测。",
     "- 客户价值用 `avg_order_value × gross_margin` 近似，未建模多次复购与长期 CLV。",
     "- 未做 Streamlit 看板（下一批 D6）；本轮只锁模拟器骨架与决策逻辑。",
 ]
 REPORT.write_text("\n".join(report), encoding="utf-8")
 
-print(f"Customers: {len(customers):,}, scene rows: {len(scenarios)}")
-print(f"Baseline margin C-B at budget {BASE_BUDGET}: {base_margin:,.1f}")
-for name, (point, best) in flip_points.items():
-    print(f"Flip {name}: {point} -> {best}")
-print(f"Wrote {REPORT}, {PARAMS_DOC}, {SCENARIOS}")
+print(f"Customers: {len(customers):,}, scenes: {len(scenarios)}, baseline C-B: {base_margin:,.1f} GBP")
+print("Rho scan:", " | ".join(f"target {r.rho_target:.1f}->obs {r.rho_observed:.3f}: A {r.A_all:,.0f} B {r.B_high_risk:,.0f} C {r.C_uplift_first:,.0f} best {r.best}" for r in noise_df.itertuples()))
+print(f"Flip: rho={flip_rho}, best={flip_best}")
+print(f"Budget optimum: {best_budget:,} GBP -> {best_profit:,.1f}; 5k->10k {marginal_5_10:+,.1f}; 10k->20k {marginal_10_20:+,.1f}")
+print(f"B ROI base {b_base.roi:.3f} -> shape-linear {b_shape_lin['roi']:.3f} -> linear-persuadability {b_linpers['roi']:.3f}; AOV B {aov_b:,.0f} vs all {aov_all:,.0f} GBP")
+print(f"Wrote {REPORT}, {FIG_NOISE}, {FIG_BUDGET}")

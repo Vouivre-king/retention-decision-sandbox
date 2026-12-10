@@ -56,11 +56,16 @@ plt.close(fig)
 
 gap_before = (mean_before - pi_test) * 100
 gap_after = (mean_after - pi_test) * 100
-judgement = (
-    "校正后校准曲线贴近对角线，说明 12.52pp 主要来自 base rate 漂移，不是模型本身错。"
-    if abs(gap_after) < abs(gap_before) / 2
-    else "校正后仍有明显偏离，说明除 base rate 外还存在特征层面的分布偏移，需分开表述。"
-)
+if abs(gap_after) < abs(gap_before) / 2:
+    judgement = (
+        f"校正后偏差从 {gap_before:+.2f}pp 收窄到 {gap_after:+.2f}pp，说明大部分来自 base rate 漂移，不是模型本身错。"
+        f"但**残留 {gap_after:+.2f}pp 不能忽略**：它来自外推集与训练集的特征分布差异（圣诞季回归客群结构不同），"
+        "所以只能说「主要」由 base rate 解释，**不能宣称完全解释、模型毫无问题**。"
+    )
+else:
+    judgement = (
+        f"校正后仍有 {gap_after:+.2f}pp 偏差，说明除 base rate 外还存在明显的特征分布偏移，需分开表述，不能归因于单一因素。"
+    )
 
 lines = [
     "",
@@ -77,8 +82,12 @@ lines = [
     judgement,
 ]
 text = REPORT.read_text(encoding="utf-8")
-if "## 8. 先验校正实验" not in text:
-    REPORT.write_text(text.rstrip() + "\n" + "\n".join(lines) + "\n", encoding="utf-8")
+section = "\n".join(lines).strip()
+if "## 8. 先验校正实验" in text:
+    head = text.split("## 8. 先验校正实验")[0].rstrip()
+    REPORT.write_text(head + "\n\n" + section + "\n", encoding="utf-8")
+else:
+    REPORT.write_text(text.rstrip() + "\n\n" + section + "\n", encoding="utf-8")
 
 print(f"pi_train={pi_train:.4f}, pi_test={pi_test:.4f}, offset={offset:+.4f}")
 print(f"mean before={mean_before:.4f}, after={mean_after:.4f}, actual={pi_test:.4f}")
