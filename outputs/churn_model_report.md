@@ -75,3 +75,15 @@
 - `notebooks/05_churn_model.py`、`outputs/feature_dictionary.md`
 - `outputs/figures/roc_curve.png`、`calibration.png`、`lift_chart.png`
 - `data/processed/churn_scores.parquet`：`customer_id, cohort, churn, churn_prob_oof, churn_prob_external`
+
+## 7. 外推集重叠客户拆分（状态文件坑 #5）
+
+外推集 2,775 人中，与训练集 active cohort 重叠 **2,170** 人，全新客户 **605** 人。
+
+| 分组 | 人数 | 实际流失率 | XGBoost 外推 AUC [95% CI] |
+|---|---:|---:|---|
+| 重叠客户 | 2,170 | 35.30% | 0.791 [0.773, 0.811] |
+| 全新客户 | 605 | 49.92% | 0.639 [0.597, 0.679] |
+
+整体外推 AUC 0.767 主要由重叠客户贡献；全新客户 AUC 0.639，仍落在 0.60–0.80 合理区间，但明显更弱。
+因此外推结论应表述为「在同分布老客上排序稳定，对新客排序能力有限」，不能夸大为完全独立样本的泛化验证。
