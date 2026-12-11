@@ -15,75 +15,86 @@
 
 ## 数据来源与合规声明
 
-- 早期用合成数据验证 pipeline，正式案例使用 **UCI Online Retail II**；两者跑的是同一套脚本。
-- 合成时代的生成器与旧 EDA 报告已归档至 **`archive/synthetic_pipeline/`**（固定种子 20261209，纯合成，仅方法验证，**非分析结论**、不得被正式产物引用）；正式 EDA 见 `outputs/eda_report.md`。
+- 早期用合成数据验证 pipeline，正式案例使用 **UCI Online Retail II**；合成时代的生成器与旧 EDA 报告已归档至 **`archive/synthetic_pipeline/`**（固定种子 20261209，纯合成，仅方法验证，**非分析结论**、不得被正式产物引用）；正式 EDA 见 `outputs/eda_report.md`。
 - **正式数据源**：UCI Online Retail II（数据集 ID 502，DOI 10.24432/C5CG6D），原始记录为 UK 非实体零售商 2009-12-01 至 2011-12-09 的交易，客户为批发商而非 C 端消费者。
-- **镜像下载地址**：`https://cdn.jsdelivr.net/gh/allanvc/onlineretail2@master/data/onlineretail2.rda`。UCI 直连限流且不支持断点续传，故使用该同表再分发；**授权 CC BY 4.0**，可再分发，署名见本段。
+- **数据镜像**：UCI 直连限流且不支持断点续传，加载脚本使用同表再分发镜像 `https://cdn.jsdelivr.net/gh/allanvc/onlineretail2@master/data/onlineretail2.rda`（**CC BY 4.0**，可再分发，署名见本段）。
 - **校验方式**：加载时硬断言 **1,067,371 行 / 8 列**（`Invoice, StockCode, Description, Quantity, InvoiceDate, Price, CustomerID, Country`），与 UCI 官方两个 sheet（525,461 + 541,910）合计一致；行数或 schema 漂移即报错，不用改动数据。
-- **原始数据不入库**：`data/raw/`、`*.rda`、`*.parquet` 均被 `.gitignore` 排除；仓库只保留加载与清洗脚本、体检与漏斗报告。
-- 干预日志为合成数据，将在 README 与报告中明确标注 `synthetic`，不声称来自真实 A/B 实验。
+- 外部效应锚定使用公开 **Hillstrom MineThatData E-Mail Analytics** A/B 数据（64,000 行），下载后校验 SHA256；只用于估计平均效应与方法复核，**不声称来自本项目客群实验**。
+- **原始数据不入库**：`data/raw/`、`data/processed/`、`*.rda`、`*.csv`、`*.parquet` 均被 `.gitignore` 排除；仓库只保留脚本、报告与图表。干净 clone 必须按下面 Quickstart 自行重建数据产物。
 - 仓库不包含任何真实客户数据、企业内部原始数据或个人隐私信息。
 - 所有对外截图中的营收必须使用指数化（基准期 = 100）或区间/比例表达，不出现真实公司名、订单号、手机号或精确营收。
-- 数据文件与配置文件已被 `.gitignore` 排除，不会上传到 GitHub。
 
 ## 目录结构
 
 ```
-archive/synthetic_pipeline/  # 合成时代归档（非分析结论，不入库引用）
+archive/synthetic_pipeline/  # 合成遗产（非分析结论，勿引用）
 data/
-  raw/                 # 原始数据（不入库）
-  processed/           # 清洗后数据（不入库）
-notebooks/             # SQL 与 Jupyter 分析流程
-requirements/          # 需求工程文档
+  raw/                 # 原始公开数据（不入库，按 Quickstart 下载）
+  processed/           # 清洗后数据与看板输入（不入库）
+notebooks/             # 数据准备与分析脚本（编号 12 保留未用，13/14 为渲染脚本）
+requirements/          # R 线需求文档（注意与 requirements.txt 不是一回事）
 app/                   # Streamlit 看板
 outputs/               # EDA、报告、英文 memo、deck、简历表述
-scripts/               # smoke test 与全仓数字一致性检查
+scripts/               # pipeline 串联、smoke test、全仓一致性检查
 ```
 
 ## 快速开始
 
-### 解释器（重要）
+### 环境
 
-本项目的开发与验收解释器是 **Python 3.13**，本机可执行文件：
-
-```
-C:\Users\李承恭\.workbuddy\binaries\python\versions\3.13.12\python.exe
-```
-
-（目录名含 `3.13.12`，`python --version` 报告 3.13.14。）**以下命令都在这个解释器下执行。**
-Windows 上请用 `python -m pip`，不要用裸 `pip`：机器上另有 PATH 上的
-`D:\python\python.exe`（3.12.10），裸 pip 会把包装到另一个解释器，导致
-`No module named ...` 的假缺失。本机 clone 后先确认：
+本项目在 **Python 3.13** 下开发。先确认版本，全程使用**同一个解释器**：
 
 ```bash
-python --version                       # 3.13.x
+python --version                       # 3.13.x 即可
 python -c "import sys; print(sys.executable)"
 ```
 
-他人 clone 后可用任意 ≥3.10 的解释器，但必须全程用同一个，按 `requirements.txt` 的版本上界安装。
+Windows 上用 `python -m pip`，不要用裸 `pip`：机器上可能另有其他 Python 解释器，裸 pip 会把包装到别处，导致 `No module named ...` 的假缺失。`requirements.txt` 的 pandas 上界 `<3`：代码按 pandas 2.x 写，3.x 有破坏性变更；其余依赖同样带版本上界。
+
+### 两行跑通（推荐）
 
 ```bash
 python -m pip install -r requirements.txt
-
-# 1. 运行 SQL 数据准备
-python notebooks/run_01_prep.py
-
-# 2. 看板冒烟测试（含全仓数字一致性检查，见下）
-python scripts/smoke_test.py
-
-# 3. 手动打开看板
-python -m streamlit run app/dashboard.py
+python scripts/run_pipeline.py
 ```
 
-`requirements.txt` 的 pandas 上界 `<3`：代码按 pandas 2.x 写，3.x 有破坏性变更；其余依赖同样加上界。
+第二条会：下载并校验两份公开原始数据 → 按固定顺序跑完 8 步 → 自动执行 smoke test。每步打印「输入 → 输出 → 行数」；任一步失败即停，返回非 0 退出码。原始数据已存在且校验通过时自动跳过下载。
+
+### 分步执行（理解每一步）
+
+| 步骤 | 命令 | 输入 → 输出 |
+|---|---|---|
+| 0. 取原始数据 | （由 `run_pipeline.py` 自动完成） | 公开镜像 → `data/raw/onlineretail2.rda` + `hillstrom_email_marketing.csv` |
+| 1. UCI 加载 | `python notebooks/load_uci.py` | `.rda` → `data/raw/online_retail_ii.parquet`（1,067,371 行硬断言） |
+| 2. 清洗 | `python notebooks/03_clean_uci.py` | 原始 parquet → `uci_clean.parquet` + `uci_cancelled.parquet` + `outputs/cleaning_funnel.md` |
+| 3. 标签审计 | `python notebooks/04_churn_label_audit.py` | `uci_clean.parquet` → `churn_labels_active/full.parquet` + `outputs/churn_label_audit.md` |
+| 4. 建模 | `python notebooks/05_churn_model.py` | 标签 + 清洗数据 → `churn_scores.parquet` + `outputs/churn_model_report.md` |
+| 5. ROI | `python notebooks/06_roi_simulator.py`<br>`python notebooks/06_prior_correction.py` | 客户级分数 → `roi_budget_curve.parquet` + `outputs/roi_report.md` |
+| 6. Hillstrom 锚定 | `python notebooks/10_response_cap_anchor.py` | 外部 A/B + 分数 → `response_cap_scan.parquet` + `outputs/uplift_appendix.md` |
+| 7. 看板输入 | `python notebooks/11_export_dashboard_inputs.py` | 模型报告 + 原始元数据 → `auc_summary.parquet` 等 3 份 |
+| 8. 验收 | `python scripts/smoke_test.py` | `data/processed/*.parquet` → 一致性报告 + 看板冒烟 PASS |
+
+可选渲染（对外物料改动后重跑）：`python notebooks/13_render_one_pager.py`（A4 单页）、`python notebooks/14_render_story_deck.py`（5 页 deck）。编号 12 保留未用。
+
+### 被 .gitignore 排除的产物
+
+`data/raw/*`、`data/processed/*`、`*.parquet`、`*.csv` 均不入库，**必须在本地按上面顺序重建**。这样设计是为了合规：仓库里不出现原始数据、客户级分数或任何可回溯到真实客户的文件。
 
 ### 验收方式：跑 smoke test，不是 curl
 
-`curl http://localhost:8512/_stcore/health` 返回 200 **只说明 Streamlit 的 HTML shell 起来了**，
-看板脚本要等 websocket 连接才真正执行——curl 200 是假阳性。真正的验收是
-`python scripts/smoke_test.py`：先跑 `scripts/check_consistency.py`（扫描 `outputs/*.md` + `requirements/*.md`：关键数字 vs parquet 实算，容差 0.5%；合成遗留字面值；废弃术语「四象限 / 个体 uplift 分位数 / 合成干预日志作为主分析口径」。报告 `outputs/consistency_report.md`），
-再用 Streamlit 官方 `AppTest` 跑一遍 dashboard，断言 0 异常、4 个 tab、关键子标题、滑杆随动与 GO/NO-GO 翻转；两步都过、退出码 0 才算通过。
-也可单独跑 `python scripts/check_consistency.py`：数字不一致、旧数字残留或废弃术语有效命中时退出码非 0；带「已移除 / 改为 / synthetic 标注」等废弃说明的历史提及不算命中，并在报告中单列。
+`curl http://localhost:8512/_stcore/health` 返回 200 **只说明 Streamlit 的 HTML shell 起来了**，看板脚本要等 websocket 连接才真正执行——curl 200 是假阳性。真正的验收是 `python scripts/smoke_test.py`：
+
+1. 先跑 `scripts/check_consistency.py`：扫描 `outputs/*.md` + `requirements/*.md`，比对关键数字与 parquet 实算（容差 0.5%）、合成遗留字面值、废弃术语（四象限 / 个体 uplift 分位数 / 合成干预日志作为主分析口径），报告写入 `outputs/consistency_report.md`。
+2. 再用 Streamlit 官方 `AppTest` 跑一遍 dashboard，断言 0 异常、4 个 tab、关键子标题、滑杆随动与 GO/NO-GO 翻转。
+
+两步都过、退出码 0 才算通过。也可单独跑：
+
+```bash
+python scripts/check_consistency.py
+python -m streamlit run app/dashboard.py     # 手动打开看板
+```
+
+若 `data/processed/*.parquet` 缺失，两个验收脚本都会打印 `[PRECHECK] ...` 两行提示并以**退出码 2** 退出（区别于"检查不通过"的 1），不会抛 traceback。此时先跑 `python scripts/run_pipeline.py`。
 
 详见 `data/data_dictionary.md` 与 `requirements/RTM.md`。
 
@@ -91,15 +102,17 @@ python -m streamlit run app/dashboard.py
 
 - [ ] `python scripts/check_consistency.py` 退出码 0，且 `outputs/consistency_report.md` 结论为 PASS；重点看**废弃术语**三项是否出现有效命中（`outputs/*.md` 与 `requirements/*.md` 都在扫描范围内）。
 - [ ] `python scripts/smoke_test.py` 退出码 0（看板 4 tabs + 滑杆随动 + GO/NO-GO + Tab4 清单，且已内含上一条检查）。
+- [ ] `python scripts/run_pipeline.py` 能在干净 checkout 下重建全部产物（数据不入库，本机需可访问公开镜像）。
 - [ ] 对外物料改过文案/图片时，重跑 `python notebooks/13_render_one_pager.py`（单页 + 数字一致）与 `python notebooks/14_render_story_deck.py`（8 项校核）。
 - [ ] 合规复核：对外截图无真实公司名/订单号/手机号/精确营收；数据来源标注为公开数据集或合成；不出现企业内部数据或真实客户隐私。
 
 ## 当前状态
 
 - [x] 仓库骨架、合规声明、数据字典
-- [x] 合成数据生成器与 SQL 数据准备
+- [x] 合成数据生成器（已归档）与 UCI 数据准备 pipeline
 - [x] EDA 与指标口径冻结（KPI 监控 + cohort 留存 + KPI RAG 阈值）
-- [ ] BRD / BPMN / 用户故事
-- [ ] churn + uplift 建模
-- [ ] ROI 模拟器与 Streamlit 看板
-- [ ] RTM / UAT 补齐、英文 one-pager
+- [x] BRD / BPMN / 用户故事（R 线 v0.2 起）
+- [x] churn + uplift 建模（含 Hillstrom 真实 A/B 复核与阴性结论）
+- [x] ROI 模拟器与 Streamlit 4-tab 看板
+- [x] RTM / UAT、英文 one-pager、5 页 deck
+- [x] 全仓一致性检查 + 干净 clone 可运行性

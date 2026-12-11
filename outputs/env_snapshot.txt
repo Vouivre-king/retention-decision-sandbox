@@ -6,8 +6,8 @@
 
 [Interpreter]
 Python 3.13.14
-Executable: C:\Users\李承恭\.workbuddy\binaries\python\versions\3.13.12\python.exe
-（目录名含 3.13.12 是安装目录，python --version 报告 3.13.14）
+Executable: <local Python 3.13 installation>   # 安装路径因机器而异，不入库
+（安装目录名可能带补丁号；以 python --version 报告的 3.13.14 为准）
 
 [Direct dependencies — 与 requirements.txt 一一对应]
 altair==6.4.0            # streamlit 传递依赖

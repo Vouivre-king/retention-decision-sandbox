@@ -17,6 +17,9 @@ from streamlit.testing.v1 import AppTest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app"))
 
+# 干净 clone 先挡一道：缺 parquet 时打印两行提示、退出码 2，不抛 traceback。
+check_consistency.require_processed_data()
+
 
 def _verdict(at):
     """从 markdown 里取判断行，返回 'go' / 'no-go' / 'other'。"""

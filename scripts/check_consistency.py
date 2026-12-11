@@ -28,6 +28,28 @@ import simulator  # noqa: E402  (纯函数，顶层无副作用)
 TOL = 0.005
 REPORT = OUT / "consistency_report.md"
 
+# 干净 clone 里 data/processed 为空（.gitignore 排除）。先给友好提示再退出，
+# 不把 FileNotFoundError 堆栈抛给评审。退出码 2 = 前置条件缺失，区别于「检查不通过」的 1。
+REQUIRED_PARQUETS = (
+    "uci_clean.parquet",
+    "churn_labels_active.parquet",
+    "churn_labels_full.parquet",
+    "churn_scores.parquet",
+    "auc_summary.parquet",
+    "roi_budget_curve.parquet",
+    "pipeline_summary.parquet",
+    "feature_importance.parquet",
+)
+
+
+def require_processed_data() -> None:
+    missing = [name for name in REQUIRED_PARQUETS if not (PROC / name).exists()]
+    if missing:
+        print("[PRECHECK] data/processed/*.parquet not found.")
+        print("Run the pipeline first: see README → Quickstart (steps 1-8).")
+        print("Missing: " + ", ".join(missing))
+        raise SystemExit(2)
+
 # 合成时代遗留值的字面模式（不写进报告）
 STALE_PATTERNS = [
     r"(?<![\d.])16,?345(?![\d.])",
@@ -226,6 +248,7 @@ def scan_deprecated_terms(docs: list[tuple[Path, str]]) -> tuple[list[tuple[str,
 
 
 def run() -> tuple[bool, list[str]]:
+    require_processed_data()
     actual = compute_actuals()
     out_mds = sorted(OUT.glob("*.md"))
     req_mds = sorted(REQ.glob("*.md"))
