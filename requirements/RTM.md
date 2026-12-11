@@ -17,7 +17,7 @@
 | BR-04 | US-05 | FR-03 | 预算/折扣/成本 what-if | 06_roi_simulator | Tab3 参数滑杆 | 参数变动 1s 内刷新、预算不足有提示 | TC-03 | UAT-04 | Pending |
 | BR-04 | US-06 | FR-05 | 三种策略 ROI 对比 | 06_roi_simulator | Tab3 策略对比表 | 全量/高风险/仅可挽回三策略并列、标注"模拟估算" | TC-05 | UAT-04 | Pending |
 | BR-05 | US-07 | NFR-01 | 脱敏与指数化 | 全局 | 全看板 | 无真实订单号/客户名/精确营收 | TC-06 | UAT-05 | Pending |
-| BR-05 | US-07 | NFR-02 | 数据来源可追溯 | README / 数据字典 | 关于页 | README 标注 UCI 公开集 + 固定种子合成 | TC-07 | UAT-05 | Pending |
+| BR-05 | US-07 | NFR-02 | 数据来源可追溯 | README / 数据字典 | 关于页 | README 标注 UCI 公开集 + 已归档的合成 pipeline 仅作回归测试 | TC-07 | UAT-05 | Pending |
 
 ## 2. 需求覆盖检查（Coverage）
 

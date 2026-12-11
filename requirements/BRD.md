@@ -74,7 +74,7 @@ flowchart TD
 ```mermaid
 flowchart TD
     A[每月数据快照<br/>公开数据集 + 合成日志] --> B[churn 模型打分<br/>流失概率]
-    B --> C[uplift 分群<br/>四象限：高/低风险 × 可挽回/不可挽回]
+    B --> C[ROI 情景模拟<br/>平均效果驱动（Hillstrom 整体效应 +0.50pp）]
     C --> D[沙盘：设定预算/折扣/成本]
     D --> E[模拟器输出<br/>增量利润 · ROI · 建议名单]
     E --> F{业务评审}
