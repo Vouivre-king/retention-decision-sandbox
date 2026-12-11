@@ -1,9 +1,11 @@
-"""全仓数字一致性检查：outputs/*.md 的声明值 vs data/processed parquet 实算值。
+"""全仓一致性检查：outputs/*.md + requirements/*.md 的声明值 vs parquet 实算值。
 
 - 容差 0.5%（相对误差），报告 outputs/consistency_report.md
-- 另外扫描 outputs/*.md 中是否残留合成时代的旧数字字面值（只在脚本里定义模式，
-  报告不复制这些字面值，避免报告自身触发命中）
-- 不一致或发现遗留值 -> 退出码非 0；smoke_test.py 会调用本脚本
+- 扫描合成时代旧数字字面值，以及废弃术语（四象限 / 个体 uplift 分位数 /
+  合成干预日志作为主分析口径时）
+- 字面模式只定义在脚本里，报告用代号引用，避免报告自身触发命中
+- 数字不一致、旧数字残留、废弃术语有效命中 -> 退出码非 0
+- smoke_test.py 会调用本脚本，故本检查失败会让看板验收一并失败
 
 运行：python scripts/check_consistency.py
 """
@@ -19,6 +21,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 PROC = ROOT / "data" / "processed"
 OUT = ROOT / "outputs"
+REQ = ROOT / "requirements"
 sys.path.insert(0, str(ROOT / "app"))
 import simulator  # noqa: E402  (纯函数，顶层无副作用)
 
@@ -33,6 +36,31 @@ STALE_PATTERNS = [
     r"(?<![\d.])51\.3(?![\d.])",
     r"(?<![\d.])289\.1(?![\d.])",
 ]
+
+# 废弃术语：报告只用代号 A/B/C 引用，不复制字面值，避免报告自身命中。
+# C 的正则刻意比术语本身宽（匹配「干预日志」），否则逐字匹配「合成干预日志」
+# 会让它永远带着 synthetic 标记、永远豁免，失去「作为主分析口径时」的判定能力。
+DEPRECATED_TERMS = [
+    ("A", re.compile(r"四\s*象限")),
+    ("B", re.compile(r"(?:个体(?:级)?\s*)?uplift\s*分位数")),
+    ("C", re.compile(r"干预\s*日志")),
+]
+
+# 已明确标注「废弃 / 非主口径 / 合成演示」的提及不算有效命中。
+# 例如 RTM 的 ~~四象限~~ → 改为、user_stories 的「已移除」、UAT 的「不在范围」、
+# BRD 的「固定种子合成干预日志」（本身即 synthetic 标注）。
+EXEMPT_MARKERS = (
+    "已移除", "移除", "废弃", "不采用", "不展示", "不在范围", "口径变更",
+    "改为", "~~", "原「", "归档", "非主口径", "不声称", "仅方法验证",
+    "历史", "无个体", "原 ",
+)
+TERM_C_EXEMPT = ("合成", "synthetic", "模拟", "演示", "标注", "非真实", "合成数据")
+# 出现这些表述时视为「作为主分析口径」，覆盖上面的豁免（防把废弃术语重新请回来）。
+# 注意不要放「真实 A/B」这类词：废弃说明里常用它当"为什么废弃"的证据，会误判。
+PRIMARY_MARKERS = ("主分析口径", "主口径", "主数据源")
+
+# 旧数字字面值若明确标注「已作废」等，属可追溯的历史说明，不算残留。
+STALE_EXEMPT_MARKERS = ("已作废", "作废", "归档")
 
 # 每项检查：指标名、从 md 抽取声明值的正则（含捕获组）、实算值键
 # 正则针对各报告实际措辞，捕获组拿到的数字才参与比对，避免把注释/区间误当声明值。
@@ -178,23 +206,49 @@ def _num(text: str) -> float:
     return float(text.replace(",", "").replace(" ", ""))
 
 
+def scan_deprecated_terms(docs: list[tuple[Path, str]]) -> tuple[list[tuple[str, str, int, str]], list[tuple[str, str, int, str]]]:
+    """返回 (有效命中, 已豁免提及)，元素为 (代号, 文件名, 行号, 原因)。"""
+    active: list[tuple[str, str, int, str]] = []
+    exempt: list[tuple[str, str, int, str]] = []
+    for code, rx in DEPRECATED_TERMS:
+        for path, text in docs:
+            for i, line in enumerate(text.splitlines(), 1):
+                if not rx.search(line):
+                    continue
+                forced = any(m in line for m in PRIMARY_MARKERS)
+                excused = any(m in line for m in EXEMPT_MARKERS)
+                if code == "C":
+                    excused = excused or any(m in line for m in TERM_C_EXEMPT)
+                item = (code, path.name, i, "主分析口径" if forced else
+                        ("已标注废弃/非主口径" if excused else "未标注"))
+                (active if (forced or not excused) else exempt).append(item)
+    return sorted(set(active)), sorted(set(exempt))
+
+
 def run() -> tuple[bool, list[str]]:
     actual = compute_actuals()
-    mds = sorted(OUT.glob("*.md"))
+    out_mds = sorted(OUT.glob("*.md"))
+    req_mds = sorted(REQ.glob("*.md"))
+    mds = out_mds + req_mds
     docs = [(p, p.read_text(encoding="utf-8")) for p in mds]
 
     # 合成遗留字面值扫描（报告不复制字面值）
-    stale_hits: list[str] = []
+    stale_active: list[str] = []
+    stale_exempt: list[str] = []
     for pat in STALE_PATTERNS:
         rx = re.compile(pat)
         for path, text in docs:
             for i, line in enumerate(text.splitlines(), 1):
                 if rx.search(line):
-                    stale_hits.append(f"{path.name}:{i}")
-    stale_hits = sorted(set(stale_hits))
+                    target = (stale_exempt if any(m in line for m in STALE_EXEMPT_MARKERS)
+                              else stale_active)
+                    target.append(f"{path.name}:{i}")
+    stale_active, stale_exempt = sorted(set(stale_active)), sorted(set(stale_exempt))
+
+    term_active, term_exempt = scan_deprecated_terms(docs)
 
     rows: list[tuple[str, str, str, str, bool]] = []
-    all_ok = not stale_hits
+    all_ok = not stale_active and not term_active
     for label, patterns, key in CHECKS:
         hits: list[tuple[str, int, float]] = []
         rx_list = [re.compile(p) for p in patterns]
@@ -222,7 +276,8 @@ def run() -> tuple[bool, list[str]]:
     lines = [
         "# 全仓数字一致性检查（D8-3）",
         "",
-        f"- 扫描范围：`outputs/*.md`，共 {len(mds)} 份；容差 **0.5%**",
+        f"- 扫描范围：`outputs/*.md` {len(out_mds)} 份 + `requirements/*.md` {len(req_mds)} 份，"
+        f"共 {len(mds)} 份；容差 **0.5%**",
         f"- 实算来源：`data/processed/*.parquet`（+ `app/simulator.py` 纯函数）",
         f"- 结论：**{'PASS' if all_ok else 'FAIL'}**",
         "",
@@ -234,13 +289,45 @@ def run() -> tuple[bool, list[str]]:
     lines += [
         "",
         f"合成时代遗留字面值扫描（{len(STALE_PATTERNS)} 个模式）："
-        f"**{'0 命中' if not stale_hits else f'{len(stale_hits)} 命中'}**",
+        f"**{'0 有效命中' if not stale_active else f'{len(stale_active)} 有效命中'}**；"
+        f"已标注作废而豁免 {len(stale_exempt)} 处。",
     ]
-    if stale_hits:
+    if stale_active:
         lines.append("")
-        lines.append("命中位置：" + ", ".join(stale_hits))
+        lines.append("有效命中位置：" + ", ".join(stale_active))
+    if stale_exempt:
         lines.append("")
-        lines.append("（合成产物已归档至 `archive/synthetic_pipeline/`，不得在 `outputs/` 复现。）")
+        lines.append("作废标注位置：" + ", ".join(stale_exempt))
+    lines.append("")
+    lines.append("（合成产物已归档至 `archive/synthetic_pipeline/`，不得在正式产物复现。）")
+
+    # 报告只写代号，不复制术语字面值，否则报告自身会成为下一个命中。
+    lines += [
+        "",
+        f"废弃术语检查（{len(DEPRECATED_TERMS)} 项，代号 A/B/C；字面模式见 "
+        "`scripts/check_consistency.py`）："
+        f"**{'0 有效命中' if not term_active else f'{len(term_active)} 有效命中'}**；"
+        f"已标注废弃/非主口径而豁免 {len(term_exempt)} 处。",
+        "",
+        "| 代号 | 有效命中 | 豁免提及 | 状态 |",
+        "|---|---:|---:|---|",
+    ]
+    for code, _ in DEPRECATED_TERMS:
+        n_active = sum(1 for h in term_active if h[0] == code)
+        n_exempt = sum(1 for h in term_exempt if h[0] == code)
+        lines.append(f"| {code} | {n_active} | {n_exempt} | "
+                     f"{'PASS' if not n_active else 'FAIL'} |")
+    lines.append("")
+    lines.append("判定：未标注废弃且被当作主分析口径使用的提法才算有效命中；"
+                 "带「已移除 / 改为 / 不在范围 / synthetic 标注」等上下文的历史说明豁免。")
+    if term_active:
+        lines.append("")
+        lines.append("有效命中位置：" + ", ".join(
+            f"{code} {name}:{i}（{why}）" for code, name, i, why in term_active))
+    if term_exempt:
+        lines.append("")
+        lines.append("豁免位置：" + ", ".join(
+            f"{code} {name}:{i}" for code, name, i, _ in term_exempt))
     REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return all_ok, lines
 
@@ -250,7 +337,8 @@ def main() -> int:
     print("\n".join(lines[:6]))
     print(f"Report: {REPORT.relative_to(ROOT)}")
     if not ok:
-        print("FAIL: inconsistent declarations or stale synthetic values.", file=sys.stderr)
+        print("FAIL: inconsistent declarations, stale synthetic values, or "
+              "active deprecated terminology.", file=sys.stderr)
         return 1
     return 0
 

@@ -81,11 +81,18 @@ python -m streamlit run app/dashboard.py
 
 `curl http://localhost:8512/_stcore/health` 返回 200 **只说明 Streamlit 的 HTML shell 起来了**，
 看板脚本要等 websocket 连接才真正执行——curl 200 是假阳性。真正的验收是
-`python scripts/smoke_test.py`：先跑 `scripts/check_consistency.py`（全仓 `outputs/*.md` 关键数字 vs parquet 实算，容差 0.5%，报告 `outputs/consistency_report.md`），
+`python scripts/smoke_test.py`：先跑 `scripts/check_consistency.py`（扫描 `outputs/*.md` + `requirements/*.md`：关键数字 vs parquet 实算，容差 0.5%；合成遗留字面值；废弃术语「四象限 / 个体 uplift 分位数 / 合成干预日志作为主分析口径」。报告 `outputs/consistency_report.md`），
 再用 Streamlit 官方 `AppTest` 跑一遍 dashboard，断言 0 异常、4 个 tab、关键子标题、滑杆随动与 GO/NO-GO 翻转；两步都过、退出码 0 才算通过。
-也可单独跑 `python scripts/check_consistency.py`（不一致时退出码非 0）。
+也可单独跑 `python scripts/check_consistency.py`：数字不一致、旧数字残留或废弃术语有效命中时退出码非 0；带「已移除 / 改为 / synthetic 标注」等废弃说明的历史提及不算命中，并在报告中单列。
 
 详见 `data/data_dictionary.md` 与 `requirements/RTM.md`。
+
+## 交付前清单（每次提交 / 投递前逐项确认）
+
+- [ ] `python scripts/check_consistency.py` 退出码 0，且 `outputs/consistency_report.md` 结论为 PASS；重点看**废弃术语**三项是否出现有效命中（`outputs/*.md` 与 `requirements/*.md` 都在扫描范围内）。
+- [ ] `python scripts/smoke_test.py` 退出码 0（看板 4 tabs + 滑杆随动 + GO/NO-GO + Tab4 清单，且已内含上一条检查）。
+- [ ] 对外物料改过文案/图片时，重跑 `python notebooks/13_render_one_pager.py`（单页 + 数字一致）与 `python notebooks/14_render_story_deck.py`（8 项校核）。
+- [ ] 合规复核：对外截图无真实公司名/订单号/手机号/精确营收；数据来源标注为公开数据集或合成；不出现企业内部数据或真实客户隐私。
 
 ## 当前状态
 
