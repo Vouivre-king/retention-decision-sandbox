@@ -15,6 +15,13 @@ import re
 import sys
 from pathlib import Path
 
+# Windows GBK 控制台默认编码无法输出中文与「→」，显式改 UTF-8。
+# hasattr 守卫：被测试框架换成无 reconfigure 的流时不要崩。
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 import numpy as np
 import pandas as pd
 

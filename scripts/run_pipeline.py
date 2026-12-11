@@ -4,6 +4,7 @@
 运行：python scripts/run_pipeline.py
 
 行为：
+- `--dry-run`：只打印 8 步计划的「输入 → 输出 → 预计耗时」，不下载、不执行，退出码 0。
 - 先取两份公开原始数据（UCI Online Retail II 镜像、Hillstrom 真实 A/B），
   已存在且校验通过则跳过；下载失败给友好提示、退出码 2，不抛堆栈。
 - 按固定顺序跑 8 步，任一失败即停（退出码 1）。
@@ -14,12 +15,20 @@
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import os
 import subprocess
 import sys
 import urllib.request
 from pathlib import Path
+
+# Windows GBK 控制台默认编码无法输出中文与「→」，显式改 UTF-8。
+# hasattr 守卫：被测试框架换成无 reconfigure 的流时不要崩。
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 ROOT = Path(__file__).resolve().parents[1]
 RAW = ROOT / "data" / "raw"
@@ -34,31 +43,35 @@ HILL_URLS = (
 )
 HILL_SHA = "0e5893329d8b93cefecc571777672028290ab69865718020c78c7284f291aece"
 
-# (标题, 输入(相对路径), 输出(相对路径), 命令列表(相对路径))
+# (标题, 输入(相对路径), 输出(相对路径), 命令列表(相对路径), 预计耗时(粗估))
+# 耗时是普通笔记本上的量级参考，仅用于 dry-run 展示；实际取决于机器与是否已有缓存。
 STEPS = [
     ("1/8  UCI 原始表 → 规范 parquet", "data/raw/onlineretail2.rda",
-     "data/raw/online_retail_ii.parquet", ["notebooks/load_uci.py"]),
+     "data/raw/online_retail_ii.parquet", ["notebooks/load_uci.py"], "约 10–30 秒"),
     ("2/8  清洗与对账", "data/raw/online_retail_ii.parquet",
-     "data/processed/uci_clean.parquet + uci_cancelled.parquet", ["notebooks/03_clean_uci.py"]),
+     "data/processed/uci_clean.parquet + uci_cancelled.parquet", ["notebooks/03_clean_uci.py"],
+     "约 20–60 秒"),
     ("3/8  双 cohort 标签审计", "data/processed/uci_clean.parquet",
      "data/processed/churn_labels_active.parquet + churn_labels_full.parquet",
-     ["notebooks/04_churn_label_audit.py"]),
+     ["notebooks/04_churn_label_audit.py"], "约 5–20 秒"),
     ("4/8  churn 建模与外推拆分", "data/processed/churn_labels_active.parquet",
      "data/processed/churn_scores.parquet + churn_model_report.md §7",
      ["notebooks/05_churn_model.py", "notebooks/06_external_overlap_check.py",
-      "notebooks/06_prior_correction.py"]),
+      "notebooks/06_prior_correction.py"], "约 2–5 分钟"),
     ("5/8  ROI + uplift 诊断", "data/processed/churn_scores.parquet",
      "data/processed/roi_budget_curve.parquet + uplift_report.md",
      ["notebooks/06_roi_simulator.py", "notebooks/07_uplift_hillstrom.py",
-      "notebooks/08_uplift_diagnostics.py", "notebooks/09_uplift_v2_multitarget.py"]),
+      "notebooks/08_uplift_diagnostics.py", "notebooks/09_uplift_v2_multitarget.py"],
+     "约 3–10 分钟"),
     ("6/8  Hillstrom 锚定 response_cap", "data/raw/hillstrom_email_marketing.csv",
      "data/processed/hillstrom_overall_effect.parquet + response_cap_scan.parquet",
-     ["notebooks/10_response_cap_anchor.py"]),
+     ["notebooks/10_response_cap_anchor.py"], "约 10–30 秒"),
     ("7/8  看板输入导出", "data/processed/churn_model_report.md + churn_scores.parquet",
      "data/processed/feature_importance.parquet + pipeline_summary.parquet + auc_summary.parquet",
-     ["notebooks/11_export_dashboard_inputs.py"]),
+     ["notebooks/11_export_dashboard_inputs.py"], "约 5–20 秒"),
     ("8/8  验收（一致性 + 看板冒烟）", "data/processed/*.parquet",
-     "outputs/consistency_report.md + smoke test PASS", ["scripts/smoke_test.py"]),
+     "outputs/consistency_report.md + smoke test PASS", ["scripts/smoke_test.py"],
+     "约 1–3 分钟"),
 ]
 
 
@@ -135,11 +148,32 @@ def _row_counts(paths: list[Path]) -> str:
     return ", ".join(bits) if bits else "—"
 
 
-def main() -> int:
+def print_plan() -> None:
+    """只打印计划：不下载原始数据、不执行任何脚本。"""
+    print("DRY RUN — 只打印计划，不下载原始数据、不执行任何脚本。")
+    print("[data] 实跑时先校验并按需下载两份公开数据（UCI 镜像 / Hillstrom A/B），本轮跳过。\n")
+    for title, inp, out, commands, est in STEPS:
+        print(f"[{title}]")
+        print(f"  input:  {inp}")
+        print(f"  output: {out}")
+        print(f"  预计耗时: {est}（粗估；{len(commands)} 个脚本）")
+    print("\n实际执行：python scripts/run_pipeline.py")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="从零重建全部分析产物（干净 clone 用）")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="只打印 8 步计划的输入→输出→预计耗时，不下载、不执行")
+    args = parser.parse_args(argv)
+
+    if args.dry_run:
+        print_plan()
+        return 0
+
     os.chdir(ROOT)
     _download_raw()
 
-    for title, inp, out, commands in STEPS:
+    for title, inp, out, commands, est in STEPS:
         print(f"\n[{title}]")
         print(f"  input:  {inp}")
         print(f"  output: {out}")
