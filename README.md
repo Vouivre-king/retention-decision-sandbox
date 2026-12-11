@@ -68,8 +68,8 @@ python scripts/run_pipeline.py
 | 1. UCI 加载 | `python notebooks/load_uci.py` | `.rda` → `data/raw/online_retail_ii.parquet`（1,067,371 行硬断言） |
 | 2. 清洗 | `python notebooks/03_clean_uci.py` | 原始 parquet → `uci_clean.parquet` + `uci_cancelled.parquet` + `outputs/cleaning_funnel.md` |
 | 3. 标签审计 | `python notebooks/04_churn_label_audit.py` | `uci_clean.parquet` → `churn_labels_active/full.parquet` + `outputs/churn_label_audit.md` |
-| 4. 建模 | `python notebooks/05_churn_model.py` | 标签 + 清洗数据 → `churn_scores.parquet` + `outputs/churn_model_report.md` |
-| 5. ROI | `python notebooks/06_roi_simulator.py`<br>`python notebooks/06_prior_correction.py` | 客户级分数 → `roi_budget_curve.parquet` + `outputs/roi_report.md` |
+| 4. 建模与外推拆分 | `python notebooks/05_churn_model.py`<br>`python notebooks/06_external_overlap_check.py`<br>`python notebooks/06_prior_correction.py` | 标签 + 清洗数据 → `churn_scores.parquet` + `churn_model_report.md`（§7 重叠客户拆分、§8 先验校正） |
+| 5. ROI 与 uplift 诊断 | `python notebooks/06_roi_simulator.py`<br>`python notebooks/07_uplift_hillstrom.py`<br>`python notebooks/08_uplift_diagnostics.py`<br>`python notebooks/09_uplift_v2_multitarget.py` | 客户级分数 + 外部 A/B → `roi_budget_curve.parquet` + `roi_report.md` + `uplift_report.md` |
 | 6. Hillstrom 锚定 | `python notebooks/10_response_cap_anchor.py` | 外部 A/B + 分数 → `response_cap_scan.parquet` + `outputs/uplift_appendix.md` |
 | 7. 看板输入 | `python notebooks/11_export_dashboard_inputs.py` | 模型报告 + 原始元数据 → `auc_summary.parquet` 等 3 份 |
 | 8. 验收 | `python scripts/smoke_test.py` | `data/processed/*.parquet` → 一致性报告 + 看板冒烟 PASS |
