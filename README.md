@@ -16,7 +16,7 @@
 ## 数据来源与合规声明
 
 - 早期用合成数据验证 pipeline，正式案例使用 **UCI Online Retail II**；两者跑的是同一套脚本。
-- `data/synthetic/` 已降级为**回归测试数据**：`synthetic_transactions.csv` 与 `generate_synthetic.py`（固定种子 20261209，纯合成），不再作为主数据源。
+- 合成时代的生成器与旧 EDA 报告已归档至 **`archive/synthetic_pipeline/`**（固定种子 20261209，纯合成，仅方法验证，**非分析结论**、不得被正式产物引用）；正式 EDA 见 `outputs/eda_report.md`。
 - **正式数据源**：UCI Online Retail II（数据集 ID 502，DOI 10.24432/C5CG6D），原始记录为 UK 非实体零售商 2009-12-01 至 2011-12-09 的交易，客户为批发商而非 C 端消费者。
 - **镜像下载地址**：`https://cdn.jsdelivr.net/gh/allanvc/onlineretail2@master/data/onlineretail2.rda`。UCI 直连限流且不支持断点续传，故使用该同表再分发；**授权 CC BY 4.0**，可再分发，署名见本段。
 - **校验方式**：加载时硬断言 **1,067,371 行 / 8 列**（`Invoice, StockCode, Description, Quantity, InvoiceDate, Price, CustomerID, Country`），与 UCI 官方两个 sheet（525,461 + 541,910）合计一致；行数或 schema 漂移即报错，不用改动数据。
@@ -29,14 +29,15 @@
 ## 目录结构
 
 ```
+archive/synthetic_pipeline/  # 合成时代归档（非分析结论，不入库引用）
 data/
-  synthetic/           # 回归测试数据（不入库）
   raw/                 # 原始数据（不入库）
   processed/           # 清洗后数据（不入库）
 notebooks/             # SQL 与 Jupyter 分析流程
 requirements/          # 需求工程文档
 app/                   # Streamlit 看板
-outputs/               # 英文 memo、deck、简历表述
+outputs/               # EDA、报告、英文 memo、deck、简历表述
+scripts/               # smoke test 与全仓数字一致性检查
 ```
 
 ## 快速开始
@@ -64,16 +65,13 @@ python -c "import sys; print(sys.executable)"
 ```bash
 python -m pip install -r requirements.txt
 
-# 1. 回归测试：重新生成合成交易数据（非主数据源）
-python data/synthetic/generate_synthetic.py
-
-# 2. 运行 SQL 数据准备
+# 1. 运行 SQL 数据准备
 python notebooks/run_01_prep.py
 
-# 3. 看板冒烟测试（验收方式，见下）
+# 2. 看板冒烟测试（含全仓数字一致性检查，见下）
 python scripts/smoke_test.py
 
-# 4. 手动打开看板
+# 3. 手动打开看板
 python -m streamlit run app/dashboard.py
 ```
 
@@ -83,8 +81,9 @@ python -m streamlit run app/dashboard.py
 
 `curl http://localhost:8512/_stcore/health` 返回 200 **只说明 Streamlit 的 HTML shell 起来了**，
 看板脚本要等 websocket 连接才真正执行——curl 200 是假阳性。真正的验收是
-`python scripts/smoke_test.py`：用 Streamlit 官方 `AppTest` 跑一遍 dashboard，
-断言 0 异常且关键子标题（`Monthly trend`、`Cohort retention heatmap`、`Decile lift (OOF)`）存在，退出码 0 才算通过。
+`python scripts/smoke_test.py`：先跑 `scripts/check_consistency.py`（全仓 `outputs/*.md` 关键数字 vs parquet 实算，容差 0.5%，报告 `outputs/consistency_report.md`），
+再用 Streamlit 官方 `AppTest` 跑一遍 dashboard，断言 0 异常、4 个 tab、关键子标题、滑杆随动与 GO/NO-GO 翻转；两步都过、退出码 0 才算通过。
+也可单独跑 `python scripts/check_consistency.py`（不一致时退出码非 0）。
 
 详见 `data/data_dictionary.md` 与 `requirements/RTM.md`。
 

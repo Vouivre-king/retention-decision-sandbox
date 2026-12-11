@@ -3,14 +3,15 @@
 验收方式必须是本脚本，不是 curl —— curl 200 只说明 Streamlit 的 HTML shell 起来了，
 脚本要等 websocket 连接才执行，200 是假阳性。
 
-覆盖：0 异常 + 三个必需子标题 + Tab3 三个 slider 改值后输出随动 +
-response_cap 跨阈值时结论行 GO/NO-GO 翻转。
+覆盖：全仓数字一致性（check_consistency）+ 0 异常 + 三个必需子标题 +
+Tab3 三个 slider 改值后输出随动 + response_cap 跨阈值时结论行 GO/NO-GO 翻转。
 
 运行：python scripts/smoke_test.py
 """
 import sys
 from pathlib import Path
 
+import check_consistency
 from streamlit.testing.v1 import AppTest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,6 +42,10 @@ def _has_nogo(at):
 
 
 def main():
+    # D8-3: 全仓数字一致性先过，再看板冒烟；报告由 check_consistency 写出
+    consistent, _ = check_consistency.run()
+    assert consistent, "cross-repo number consistency failed; see outputs/consistency_report.md"
+
     at = AppTest.from_file(str(ROOT / "app" / "dashboard.py"), default_timeout=180)
     at.run()
     assert len(at.exception) == 0, [str(e.value) for e in at.exception]
@@ -90,8 +95,9 @@ def main():
     at.slider(key="cap").set_value(0.12).run()
 
     assert len(at.exception) == 0, [str(e.value) for e in at.exception]
-    print(f"PASS: 0 exceptions, {len(at.tabs)} tabs, {len(at.subheader)} subheaders, "
-          f"3 sliders reactive, cap flips GO/NO-GO, Tab4 {reach} rows + CSV + NO-GO")
+    print(f"PASS: consistency OK, 0 exceptions, {len(at.tabs)} tabs, "
+          f"{len(at.subheader)} subheaders, 3 sliders reactive, cap flips GO/NO-GO, "
+          f"Tab4 {reach} rows + CSV + NO-GO")
 
 
 if __name__ == "__main__":
