@@ -94,11 +94,13 @@ flowchart TD
 
 | 文档 | 状态 | 说明 |
 |---|---|---|
-| BR.md（本文） | v0.2 Draft | 需求框架 + as-is/to-be 流程 |
+| BR.md（本文） | v0.3 Draft | 需求框架 + as-is/to-be 流程 |
+| bpmn_process.md | v0.1 Draft | BPMN as-is/to-be 泳道图 + 数字引用清单 |
+| dashboard_wireframe.md | v0.1 Draft | Tab1-4 看板线框（对齐真实 Streamlit 4 tabs） |
 | stakeholder_map.md | v0.1 Draft | 干系人地图 + 影响力/关注度矩阵 |
 | user_stories.md | v0.1 Draft | 用户故事 + 验收标准 |
-| RTM.md | v0.2 Draft | 需求→故事→模块→看板→用例全链 |
-| UAT_pack.md | v0.1 Draft | UAT 方案 + 用例 + 签收 |
+| RTM.md | v0.3 Draft | 需求→故事→模块→看板→用例全链；数字已按 outputs/ 定稿回填 |
+| UAT_pack.md | v0.2 Draft | UAT 方案 + 真实看板用例 + 签收 |
 
 ## 10. 变更记录
 
@@ -106,3 +108,4 @@ flowchart TD
 |---|---|---|
 | 2026-12-09 | v0.1 | 初版（背景、目标、范围、BR-01~05） |
 | 2026-12-09 | v0.2 | 补 as-is/to-be 流程图、干系人摘要、用户故事挂接、交付物清单；数字指标标注待 D 线定稿 |
+| 2026-12-11 | v0.3 | 交付物清单补 bpmn_process.md / dashboard_wireframe.md；RTM 升 v0.3、UAT 升 v0.2（数字全部来自 outputs/ 定稿） |
